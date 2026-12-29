@@ -1,36 +1,3 @@
-/**
- * blueprintValidator.js — Blueprint Cross-Validator ⭐ NEW V2
- * 
- * FIRST PRINCIPLES:
- * In the V1 design, the Architect's output went directly to the Planner.
- * Problem: if the Architect designed an API endpoint for a table that 
- * doesn't exist, the Coder would write broken code 10 steps later.
- * 
- * The Blueprint Validator sits BETWEEN Architect and Planner.
- * Its ONLY job: find contradictions in the blueprint BEFORE 
- * any code is written. Catch problems early = save tokens later.
- * 
- * WHAT IT CHECKS:
- * 1. Every API endpoint references a table that exists in the schema
- * 2. Every frontend page calls APIs that actually exist
- * 3. Every foreign key references an existing table and field
- * 4. Every entity from the spec has at least one DB table
- * 5. Auth/role requirements are consistent (API says "admin only" → page respects that)
- * 6. No orphan tables (table exists but no API uses it)
- * 
- * WHY NOT USE LLM FOR THIS?
- * Validation is deterministic logic — comparing strings, checking existence.
- * Using an LLM here would be wasteful and unreliable. 
- * Pure code = 100% accurate, zero tokens, instant execution.
- * 
- * ROUTING:
- * - Valid → goes to Planner
- * - DB issues → routes back to architectStep2
- * - API issues → routes back to architectStep3
- * - Page issues → routes back to architectStep4
- * - Max 2 validation loops, then force proceed with warnings
- */
-
 const MAX_VALIDATION_CYCLES = 2;
 
 /**
@@ -47,17 +14,27 @@ export async function blueprintValidatorNode(state) {
   // ─── CHECK 1: Every entity has a DB table ──────────────────
 
   if (entities && dbSchema?.tables) {
-    const tableNames = new Set(
-      dbSchema.tables.map(t => t.name.toLowerCase().replace(/s$/, "")) // normalize: "users" → "user"
-    );
-    // Also add the exact table names
-    dbSchema.tables.forEach(t => tableNames.add(t.name.toLowerCase()));
+    const tableNames = new Set();
+    for (const t of dbSchema.tables) {
+      const name = t.name.toLowerCase();
+      tableNames.add(name);                          // "todo_items"
+      tableNames.add(name.replace(/s$/, ""));        // "todo_item"
+      tableNames.add(name.replace(/_/g, ""));        // "todoitems"
+      tableNames.add(name.replace(/_/g, "").replace(/s$/, "")); // "todoitem"
+    }
 
     for (const entity of entities) {
-      const entityName = entity.name.toLowerCase();
-      const hasTable = tableNames.has(entityName) ||
-        tableNames.has(entityName + "s") ||
-        tableNames.has(entityName.replace(/y$/, "ie") + "s"); // category → categories
+      // Convert PascalCase to snake_case: "TodoItem" → "todo_item"
+      const snakeName = entity.name
+        .replace(/([a-z])([A-Z])/g, "$1_$2")
+        .toLowerCase();
+      const plainName = entity.name.toLowerCase(); // "todoitem"
+
+      const hasTable = tableNames.has(plainName) ||
+        tableNames.has(plainName + "s") ||
+        tableNames.has(snakeName) ||
+        tableNames.has(snakeName + "s") ||
+        tableNames.has(snakeName.replace(/y$/, "ie") + "s");
       if (!hasTable) {
         issues.push({
           type: "missing_table",
@@ -102,14 +79,17 @@ export async function blueprintValidatorNode(state) {
 
     for (const endpoint of apiEndpoints) {
       if (endpoint.relatedTable) {
-        const related = endpoint.relatedTable.toLowerCase();
-        if (!tableNameSet.has(related)) {
-          issues.push({
-            type: "orphan_endpoint",
-            severity: "error",
-            fixTarget: "architectStep3",
-            message: `API "${endpoint.method} ${endpoint.path}" references table "${endpoint.relatedTable}" which doesn't exist.`,
-          });
+        // relatedTable can be comma-separated: "todo_items, categories"
+        const tables = endpoint.relatedTable.split(",").map(t => t.trim().toLowerCase());
+        for (const tableName of tables) {
+          if (tableName && !tableNameSet.has(tableName)) {
+            issues.push({
+              type: "orphan_endpoint",
+              severity: "error",
+              fixTarget: "architectStep3",
+              message: `API "${endpoint.method} ${endpoint.path}" references table "${tableName}" which doesn't exist.`,
+            });
+          }
         }
       }
     }

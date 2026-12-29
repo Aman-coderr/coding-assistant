@@ -1,30 +1,4 @@
-/**
- * state.js — Complete V2 State Definition
- * 
- * FIRST PRINCIPLES:
- * In LangGraph, state is the ONLY way nodes communicate.
- * Node A writes to state → Node B reads from state.
- * There's no direct function call between nodes.
- * 
- * This file defines the FULL state shape for all 30 nodes.
- * We define it all upfront even though Phase 1 only uses a subset.
- * Why? Because changing state shape later with active checkpoints 
- * can cause compatibility issues. Better to define it right once.
- * 
- * REDUCERS:
- * - Simple fields (string, number, boolean, object): "last write wins" — no reducer needed
- * - Array fields that accumulate: need a reducer that merges old + new
- * - LangGraph's Annotation.Root handles this
- */
-
 import { Annotation } from "@langchain/langgraph";
-
-/**
- * The complete state definition for AI Dev Team V2
- * 
- * Every node reads from and writes to this state.
- * Each field has a comment explaining which node owns it.
- */
 export const AgentState = Annotation.Root({
 
   // ─── USER INPUT ───────────────────────────────────────────
@@ -145,6 +119,34 @@ export const AgentState = Annotation.Root({
     default: () => false,
   }),
 
+  // ─── DEV LOOP (Phase 4) ──────────────────────────────────
+  // The currently active task(s)
+  currentTask: Annotation({
+    reducer: (_, y) => y ?? null,
+    default: () => null,
+  }),
+
+  // Track status of each task: { "setup-1": "done", "setup-2": "in_progress", ... }
+  taskStatuses: Annotation({
+    reducer: (existing, incoming) => {
+      if (!incoming) return existing;
+      return { ...existing, ...incoming };
+    },
+    default: () => ({}),
+  }),
+
+  // Context package built for the coder
+  contextPackage: Annotation({
+    reducer: (_, y) => y ?? null,
+    default: () => null,
+  }),
+
+  // Latest coder output (files written)
+  coderOutput: Annotation({
+    reducer: (_, y) => y ?? null,
+    default: () => null,
+  }),
+
   // ─── REVIEWER ─────────────────────────────────────────────
   reviewResult: Annotation({
     reducer: (_, y) => y ?? { verdict: "", issues: [], reviewCycle: 0 },
@@ -197,6 +199,11 @@ export const AgentState = Annotation.Root({
   deploymentConfig: Annotation({
     reducer: (_, y) => y ?? { platform: "", files: [], instructions: [] },
     default: () => ({ platform: "", files: [], instructions: [] }),
+  }),
+
+  deploymentAttempts: Annotation({
+    reducer: (_, y) => y ?? 0,
+    default: () => 0,
   }),
 
   // ─── TOKEN TRACKING (V2 NEW) ──────────────────────────────

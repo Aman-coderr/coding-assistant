@@ -1,7 +1,3 @@
-/**
- * pmAgent.js — Project Manager Agent (Fixed Token Tracking)
- */
-
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 
 const PM_SYSTEM_PROMPT = `You are the PM Agent in an AI software development team.

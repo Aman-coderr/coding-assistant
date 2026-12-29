@@ -1,27 +1,3 @@
-/**
- * plannerAgent.js — Planner Agent
- * 
- * FIRST PRINCIPLES:
- * An architect gives you a blueprint of a house. You can't build
- * the roof before the walls, or the walls before the foundation.
- * 
- * The Planner takes the Architect's blueprint and creates a
- * BUILD ORDER — which file to write first, which depends on what,
- * and which things can happen in parallel.
- * 
- * WHY NOT JUST LET THE CODER FIGURE IT OUT?
- * Because the Coder works on ONE task at a time.
- * It doesn't see the big picture. If it writes the API route
- * before the model exists, it'll import a file that doesn't exist yet.
- * 
- * MANDATORY PHASE ORDER:
- * 1. Project Setup + Database + Models
- * 2. Common Middleware + Utilities  
- * 3. Backend API Routes
- * 4. Frontend Pages + Components
- * 5. Integration + End-to-End Wiring
- */
-
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 
 const PLANNER_PROMPT = `You are the Planner Agent in an AI software development team.
