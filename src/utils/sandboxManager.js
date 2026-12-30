@@ -1,3 +1,5 @@
+import { generateCreateTableSQL } from "./databaseSchema.js";
+import * as e2b from "./e2bSandbox.js";
 /**
  * sandboxManager.js — Complete Docker Sandbox
  * 
@@ -15,20 +17,25 @@
  * 5. Health check everything
  */
 
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import fs from "fs";
 import path from "path";
 
 const sandboxes = new Map();
 const NETWORK_NAME = "aidev-network";
 
-// Check Docker availability
-let dockerAvailable = false;
-try {
-  execSync("docker info", { stdio: "pipe", timeout: 5000 });
-  dockerAvailable = true;
-} catch (e) {
-  console.warn("⚠️ Docker not available.");
+// Probe Docker only when a local sandbox is requested.
+let dockerAvailable;
+function hasDocker() {
+  if (dockerAvailable === undefined) {
+    try {
+      execFileSync("docker", ["info"], { stdio: "pipe", timeout: 5000 });
+      dockerAvailable = true;
+    } catch {
+      dockerAvailable = false;
+    }
+  }
+  return dockerAvailable;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -73,7 +80,9 @@ function waitForContainer(containerId, checkCmd, maxAttempts = 20) {
 // CREATE SANDBOX
 // ═══════════════════════════════════════════════════════════════
 
-export async function createSandbox(folderStructure, dependencies, dbSchema) {
+export async function createSandbox(folderStructure, dependencies, dbSchema, threadId) {
+  if (e2b.e2bSettings()) return e2b.createSandbox(dependencies, dbSchema, threadId);
+  hasDocker();
   const sandboxId = `sandbox-${Date.now()}`;
   const sandboxBase = process.env.SANDBOX_DIR || path.join(process.cwd(), "sandboxes");
   const sandboxPath = path.join(sandboxBase, sandboxId);
@@ -134,8 +143,13 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
     }, null, 2));
   }
 
+  const needsBackend = Boolean(dependencies?.backend);
+  const needsDatabase = needsBackend && Boolean(dbSchema?.tables?.length);
+
   // Detect DB type
-  const dbType = dependencies?.backend?.dependencies?.mongoose ? "mongo" : "postgres";
+  const dbType = (dbSchema?.databaseType
+    ? dbSchema.databaseType.toLowerCase() === "mongodb"
+    : Boolean(dependencies?.backend?.dependencies?.mongoose)) ? "mongo" : "postgres";
   const dbContainerName = `aidev-db-${sandboxId}`;
   const backendContainerName = `aidev-backend-${sandboxId}`;
   const frontendContainerName = `aidev-frontend-${sandboxId}`;
@@ -150,19 +164,27 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
 
   fs.writeFileSync(path.join(backendPath, ".env"), [
     "PORT=5000",
-    `DATABASE_URL=${dbUrl}`,
+    ...(needsDatabase ? [`DATABASE_URL=${dbUrl}`] : []),
     "JWT_SECRET=dev-secret-change-in-production",
     "NODE_ENV=development",
   ].join("\n") + "\n");
 
   fs.writeFileSync(path.join(frontendPath, ".env"), [
-    `VITE_API_URL=http://localhost:5000/api`,
+    ...(needsBackend ? ["VITE_API_URL=http://localhost:5000/api"] : []),
   ].join("\n") + "\n");
+
+  fs.writeFileSync(path.join(sandboxPath, ".gitignore"), "node_modules/\n.env\n.env.*\n!.env.example\ndist/\n");
 
   // ─── Step 4: Initialize Git ───────────────────────────────
 
   try {
     execSync("git init", { cwd: sandboxPath, stdio: "pipe" });
+    try {
+      execFileSync("git", ["var", "GIT_AUTHOR_IDENT"], { cwd: sandboxPath, stdio: "pipe" });
+    } catch {
+      execFileSync("git", ["config", "--local", "user.name", "AI Dev Team"], { cwd: sandboxPath });
+      execFileSync("git", ["config", "--local", "user.email", "aidev@localhost"], { cwd: sandboxPath });
+    }
     execSync("git add -A", { cwd: sandboxPath, stdio: "pipe" });
     execSync('git commit -m "Initial scaffold" --allow-empty', { cwd: sandboxPath, stdio: "pipe" });
     execSync("git tag v0.0.0", { cwd: sandboxPath, stdio: "pipe" });
@@ -176,15 +198,16 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
   let dbContainerId = null;
   let backendContainerId = null;
   let frontendContainerId = null;
+  let setupError = null;
 
   if (dockerAvailable) {
     try {
       ensureNetwork();
 
       // --- Database Container ---
-      console.log(`\n   🗄️  Starting ${dbType === "mongo" ? "MongoDB" : "PostgreSQL"} container...`);
+      if (needsDatabase) console.log(`\n   🗄️  Starting ${dbType === "mongo" ? "MongoDB" : "PostgreSQL"} container...`);
 
-      if (dbType === "mongo") {
+      if (needsDatabase && dbType === "mongo") {
         dbContainerId = execSync([
           "docker run -d",
           `--name ${dbContainerName}`,
@@ -199,7 +222,7 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
         const dbReady = waitForContainer(dbContainerId, "mongosh --eval 'db.runCommand({ping:1})' --quiet", 30);
         console.log(dbReady ? "   ✅ MongoDB ready" : "   ⚠️ MongoDB may not be ready");
 
-      } else {
+      } else if (needsDatabase) {
         dbContainerId = execSync([
           "docker run -d",
           `--name ${dbContainerName}`,
@@ -218,48 +241,49 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
       }
 
       // --- Create Tables ---
-      if (dbSchema && dbType === "postgres") {
+      if (needsDatabase && dbType === "postgres") {
         console.log("   📊 Creating database tables...");
         const sql = generateCreateTableSQL(dbSchema);
         if (sql) {
           const sqlEscaped = sql.replace(/'/g, "'\\''");
           const createResult = dockerExec(dbContainerId,
-            `psql -U postgres -d appdb -c '${sqlEscaped}'`, 15000);
+            `psql -v ON_ERROR_STOP=1 -U postgres -d appdb -c '${sqlEscaped}'`, 15000);
           if (createResult.exitCode === 0) {
             console.log("   ✅ Tables created");
           } else {
-            console.warn(`   ⚠️ Table creation issues: ${createResult.stderr.slice(0, 200)}`);
+            throw new Error(`Database schema initialization failed: ${createResult.stderr.trim()}`);
           }
         }
       }
 
-      if (dbSchema && dbType === "mongo") {
+      if (needsDatabase && dbType === "mongo") {
         console.log("   📊 MongoDB collections will be created on first insert (schemaless)");
       }
 
-      // --- Backend Container ---
-      console.log("\n   🖥️  Starting Backend container...");
-      backendContainerId = execSync([
-        "docker run -d",
-        `--name ${backendContainerName}`,
-        `--network ${NETWORK_NAME}`,
-        `-v "${sandboxPath}:/app"`,
-        "-w /app",
-        `-e DATABASE_URL=${dbUrl}`,
-        "-e JWT_SECRET=dev-secret-change-in-production",
-        "-e PORT=5000",
-        "-e NODE_ENV=development",
-        "node:20-slim",
-        "tail -f /dev/null",
-      ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 30000 }).trim();
+      if (needsBackend) {
+        console.log("\n   🖥️  Starting Backend container...");
+        backendContainerId = execSync([
+          "docker run -d",
+          `--name ${backendContainerName}`,
+          `--network ${NETWORK_NAME}`,
+          `-v "${sandboxPath}:/app"`,
+          "-w /app",
+          ...(needsDatabase ? [`-e DATABASE_URL=${dbUrl}`] : []),
+          "-e JWT_SECRET=dev-secret-change-in-production",
+          "-e PORT=5000",
+          "-e NODE_ENV=development",
+          "node:20-slim",
+          "tail -f /dev/null",
+        ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 30000 }).trim();
 
-      console.log(`   🖥️  Backend container: ${backendContainerId.slice(0, 12)}`);
+        console.log(`   🖥️  Backend container: ${backendContainerId.slice(0, 12)}`);
 
-      console.log("   📦 Installing backend dependencies...");
-      const backendInstall = dockerExec(backendContainerId, "cd /app/backend && npm install 2>&1", 120000);
-      console.log(backendInstall.exitCode === 0
-        ? "   ✅ Backend dependencies installed"
-        : `   ⚠️ Backend npm install issues: ${backendInstall.stderr.slice(0, 200)}`);
+        console.log("   📦 Installing backend dependencies...");
+        const backendInstall = dockerExec(backendContainerId, "cd /app/backend && npm install 2>&1", 120000);
+        console.log(backendInstall.exitCode === 0
+          ? "   ✅ Backend dependencies installed"
+          : `   ⚠️ Backend npm install issues: ${backendInstall.stderr.slice(0, 200)}`);
+      }
 
       // --- Frontend Container ---
       console.log("\n   🎨 Starting Frontend container...");
@@ -269,7 +293,7 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
         `--network ${NETWORK_NAME}`,
         `-v "${sandboxPath}:/app"`,
         "-w /app",
-        `-e VITE_API_URL=http://${backendContainerName}:5000/api`,
+        ...(needsBackend ? [`-e VITE_API_URL=http://${backendContainerName}:5000/api`] : []),
         "node:20-slim",
         "tail -f /dev/null",
       ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 30000 }).trim();
@@ -283,8 +307,14 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
         : `   ⚠️ Frontend npm install issues: ${frontendInstall.stderr.slice(0, 200)}`);
 
     } catch (e) {
-      console.warn(`   ⚠️ Docker setup failed: ${e.message}`);
-      console.warn("   Falling back to local-only mode");
+      setupError = e.message;
+      for (const containerId of [frontendContainerId, backendContainerId, dbContainerId].filter(Boolean)) {
+        try {
+          execFileSync("docker", ["rm", "-f", containerId], { stdio: "pipe", timeout: 10000 });
+        } catch (cleanupError) {
+          console.warn(`Docker cleanup failed: ${cleanupError.message}`);
+        }
+      }
     }
   }
 
@@ -294,6 +324,8 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
     path: sandboxPath,
     backendPath,
     frontendPath,
+    needsBackend,
+    needsDatabase,
     dbType,
     dbContainerId,
     backendContainerId,
@@ -302,7 +334,7 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
     backendContainerName,
     frontendContainerName,
     createdAt: Date.now(),
-    snapshotCount: 0,
+    setupError,
   });
 
   return sandboxId;
@@ -316,7 +348,11 @@ export async function createSandbox(folderStructure, dependencies, dbSchema) {
  * Reconnect to an existing sandbox folder by recreating Docker containers.
  * Used when resuming a project — code files exist on disk, containers are gone.
  */
-export async function reconnectSandbox(sandboxId) {
+export async function reconnectSandbox(sandboxId, provider = "docker") {
+  const configured = e2b.e2bSettings() ? "e2b" : "docker";
+  if (provider !== configured) throw new Error(`This checkpoint requires SANDBOX_PROVIDER=${provider}`);
+  if (provider === "e2b") return e2b.reconnectSandbox(sandboxId);
+  hasDocker();
   const sandboxBase = process.env.SANDBOX_DIR || path.join(process.cwd(), "sandboxes");
   const sandboxPath = path.join(sandboxBase, sandboxId);
 
@@ -332,6 +368,11 @@ export async function reconnectSandbox(sandboxId) {
 
   const backendPath = path.join(sandboxPath, "backend");
   const frontendPath = path.join(sandboxPath, "frontend");
+
+  const needsBackend = fs.existsSync(path.join(backendPath, "package.json"));
+  const backendEnv = path.join(backendPath, ".env");
+  const needsDatabase = needsBackend && fs.existsSync(backendEnv)
+    && /^DATABASE_URL=/m.test(fs.readFileSync(backendEnv, "utf8"));
 
   // Detect DB type from backend package.json
   let dbType = "postgres";
@@ -362,11 +403,12 @@ export async function reconnectSandbox(sandboxId) {
     ensureNetwork();
 
     // --- DB Container ---
-    console.log(`   🗄️  Starting ${dbType === "mongo" ? "MongoDB" : "PostgreSQL"}...`);
+    if (needsDatabase) console.log(`   🗄️  Starting ${dbType === "mongo" ? "MongoDB" : "PostgreSQL"}...`);
     const volumeName = `aidev-dbdata-${sandboxId}`;
 
     let dbContainerId;
-    if (dbType === "mongo") {
+    let backendContainerId;
+    if (needsDatabase && dbType === "mongo") {
       dbContainerId = execSync([
         "docker run -d",
         `--name ${dbContainerName}`,
@@ -377,7 +419,7 @@ export async function reconnectSandbox(sandboxId) {
       ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 60000 }).trim();
       console.log("   ⏳ Waiting for MongoDB...");
       waitForContainer(dbContainerId, "mongosh --eval 'db.runCommand({ping:1})' --quiet", 30);
-    } else {
+    } else if (needsDatabase) {
       dbContainerId = execSync([
         "docker run -d",
         `--name ${dbContainerName}`,
@@ -391,27 +433,29 @@ export async function reconnectSandbox(sandboxId) {
       console.log("   ⏳ Waiting for PostgreSQL...");
       waitForContainer(dbContainerId, "pg_isready -U postgres", 30);
     }
-    console.log("   ✅ Database ready");
+    if (needsDatabase) console.log("   ✅ Database ready");
 
-    // --- Backend Container ---
-    console.log("   🖥️  Starting Backend container...");
-    const backendContainerId = execSync([
-      "docker run -d",
-      `--name ${backendContainerName}`,
-      `--network ${NETWORK_NAME}`,
-      `-v "${sandboxPath}:/app"`,
-      "-w /app",
-      `-e DATABASE_URL=${dbUrl}`,
-      "-e JWT_SECRET=dev-secret-change-in-production",
-      "-e PORT=5000",
-      "-e NODE_ENV=development",
-      "node:20-slim",
-      "tail -f /dev/null",
-    ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 30000 }).trim();
+    if (needsBackend) {
+      // --- Backend Container ---
+      console.log("   🖥️  Starting Backend container...");
+      backendContainerId = execSync([
+        "docker run -d",
+        `--name ${backendContainerName}`,
+        `--network ${NETWORK_NAME}`,
+        `-v "${sandboxPath}:/app"`,
+        "-w /app",
+        ...(needsDatabase ? [`-e DATABASE_URL=${dbUrl}`] : []),
+        "-e JWT_SECRET=dev-secret-change-in-production",
+        "-e PORT=5000",
+        "-e NODE_ENV=development",
+        "node:20-slim",
+        "tail -f /dev/null",
+      ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 30000 }).trim();
 
-    console.log("   📦 Installing backend dependencies...");
-    dockerExec(backendContainerId, "cd /app/backend && npm install 2>&1", 120000);
-    console.log("   ✅ Backend ready");
+      console.log("   📦 Installing backend dependencies...");
+      dockerExec(backendContainerId, "cd /app/backend && npm install 2>&1", 120000);
+      console.log("   ✅ Backend ready");
+    }
 
     // --- Frontend Container ---
     console.log("   🎨 Starting Frontend container...");
@@ -421,7 +465,7 @@ export async function reconnectSandbox(sandboxId) {
       `--network ${NETWORK_NAME}`,
       `-v "${sandboxPath}:/app"`,
       "-w /app",
-      `-e VITE_API_URL=http://${backendContainerName}:5000/api`,
+      ...(needsBackend ? [`-e VITE_API_URL=http://${backendContainerName}:5000/api`] : []),
       "node:20-slim",
       "tail -f /dev/null",
     ].join(" "), { encoding: "utf-8", stdio: "pipe", timeout: 30000 }).trim();
@@ -435,6 +479,8 @@ export async function reconnectSandbox(sandboxId) {
       path: sandboxPath,
       backendPath,
       frontendPath,
+      needsBackend,
+      needsDatabase,
       dbType,
       dbContainerId,
       backendContainerId,
@@ -443,7 +489,6 @@ export async function reconnectSandbox(sandboxId) {
       backendContainerName,
       frontendContainerName,
       createdAt: Date.now(),
-      snapshotCount: 0,
     });
 
     console.log("   ✅ Sandbox reconnected! All containers running.\n");
@@ -458,56 +503,16 @@ export async function reconnectSandbox(sandboxId) {
 // ═══════════════════════════════════════════════════════════════
 // ═══════════════════════════════════════════════════════════════
 
-function generateCreateTableSQL(dbSchema) {
-  if (!dbSchema?.tables?.length) return null;
-
-  const statements = [];
-
-  for (const table of dbSchema.tables) {
-    const fields = (table.fields || []).map(f => {
-      const constraints = (f.constraints || []).join(" ");
-      return `  ${f.name} ${f.type || "TEXT"} ${constraints}`.trimEnd();
-    });
-
-    let sql = `CREATE TABLE IF NOT EXISTS ${table.name} (\n${fields.join(",\n")}\n)`;
-    statements.push(sql + ";");
-  }
-
-  // Add foreign keys as ALTER TABLE (safer — handles table creation order)
-  for (const table of dbSchema.tables) {
-    if (table.foreignKeys) {
-      for (const fk of table.foreignKeys) {
-        statements.push(
-          `ALTER TABLE ${table.name} ADD CONSTRAINT IF NOT EXISTS fk_${table.name}_${fk.field} ` +
-          `FOREIGN KEY (${fk.field}) REFERENCES ${fk.references} ON DELETE ${fk.onDelete || "CASCADE"};`
-        );
-      }
-    }
-  }
-
-  // Add indexes
-  for (const table of dbSchema.tables) {
-    if (table.indexes) {
-      for (const idx of table.indexes) {
-        const idxName = `idx_${table.name}_${idx.replace(/,/g, "_")}`;
-        statements.push(
-          `CREATE INDEX IF NOT EXISTS ${idxName} ON ${table.name} (${idx});`
-        );
-      }
-    }
-  }
-
-  return statements.join("\n");
-}
-
 // ═══════════════════════════════════════════════════════════════
 // HEALTH CHECK
 // ═══════════════════════════════════════════════════════════════
 
 export async function healthCheck(sandboxId) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.healthCheck(sandboxId);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) return { healthy: false, failures: ["Sandbox not found"] };
 
+  if (sandbox.setupError) return { healthy: false, failures: [sandbox.setupError] };
   const failures = [];
 
   // Check directories
@@ -515,12 +520,12 @@ export async function healthCheck(sandboxId) {
   if (!fs.existsSync(sandbox.frontendPath)) failures.push("Frontend directory missing");
 
   // Check package.json
-  if (!fs.existsSync(path.join(sandbox.backendPath, "package.json"))) failures.push("Backend package.json missing");
+  if (sandbox.needsBackend && !fs.existsSync(path.join(sandbox.backendPath, "package.json"))) failures.push("Backend package.json missing");
   if (!fs.existsSync(path.join(sandbox.frontendPath, "package.json"))) failures.push("Frontend package.json missing");
 
   // Check Git
-  try { execSync("git status", { cwd: sandbox.path, stdio: "pipe" }); }
-  catch (e) { failures.push("Git not initialized"); }
+  try { execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: sandbox.path, stdio: "pipe" }); }
+  catch (e) { failures.push("Initial Git snapshot is missing"); }
 
   // Check DB container
   if (sandbox.dbContainerId) {
@@ -531,6 +536,8 @@ export async function healthCheck(sandboxId) {
       const result = dockerExec(sandbox.dbContainerId, "mongosh --eval 'db.runCommand({ping:1})' --quiet", 5000);
       if (result.exitCode !== 0) failures.push("MongoDB not responding");
     }
+  } else if (sandbox.needsDatabase) {
+    failures.push("No database container");
   }
 
   // Check Backend container
@@ -538,9 +545,7 @@ export async function healthCheck(sandboxId) {
     const result = dockerExec(sandbox.backendContainerId, "node --version", 5000);
     if (result.exitCode !== 0) failures.push("Backend container not responding");
 
-    const nmCheck = dockerExec(sandbox.backendContainerId, "ls /app/backend/node_modules/.package-lock.json 2>/dev/null", 5000);
-    if (nmCheck.exitCode !== 0) failures.push("Backend node_modules not installed");
-  } else {
+  } else if (sandbox.needsBackend) {
     failures.push("No backend container");
   }
 
@@ -566,7 +571,7 @@ export async function healthCheck(sandboxId) {
     healthy: failures.length === 0,
     failures,
     sandboxPath: sandbox.path,
-    dockerEnabled: !!sandbox.backendContainerId,
+    dockerEnabled: Boolean(sandbox.backendContainerId || sandbox.frontendContainerId),
   };
 }
 
@@ -575,6 +580,7 @@ export async function healthCheck(sandboxId) {
 // ═══════════════════════════════════════════════════════════════
 
 export function writeFile(sandboxId, filePath, content) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.writeFile(sandboxId, filePath, content);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
   const fullPath = path.join(sandbox.path, filePath);
@@ -583,6 +589,7 @@ export function writeFile(sandboxId, filePath, content) {
 }
 
 export function readFile(sandboxId, filePath) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.readFile(sandboxId, filePath);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
   const fullPath = path.join(sandbox.path, filePath);
@@ -591,6 +598,7 @@ export function readFile(sandboxId, filePath) {
 }
 
 export function getFileList(sandboxId) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.getFileList(sandboxId);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
   const files = [];
@@ -616,35 +624,17 @@ export function getFileList(sandboxId) {
  * Detects backend vs frontend from the command path.
  */
 export function executeCommand(sandboxId, command, timeout = 30000) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.executeCommand(sandboxId, command, timeout);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
 
-  // Route to correct container based on command content
-  if (sandbox.backendContainerId && (command.includes("/app/backend") || command.includes("cd /app/backend"))) {
-    return dockerExec(sandbox.backendContainerId, command, timeout);
+  const containerId = /(?:^|[\s/])frontend\//.test(command) || /\bcd (?:\/app\/)?frontend\b/.test(command)
+    ? sandbox.frontendContainerId
+    : sandbox.backendContainerId || sandbox.frontendContainerId;
+  if (!containerId || sandbox.setupError) {
+    return { stdout: "", stderr: "The required Docker sandbox container is unavailable", exitCode: 1 };
   }
-  if (sandbox.frontendContainerId && (command.includes("/app/frontend") || command.includes("cd /app/frontend"))) {
-    return dockerExec(sandbox.frontendContainerId, command, timeout);
-  }
-
-  // Default: use backend container for general commands
-  if (sandbox.backendContainerId) {
-    return dockerExec(sandbox.backendContainerId, command, timeout);
-  }
-
-  // Local fallback
-  try {
-    const stdout = execSync(command, {
-      cwd: sandbox.path, timeout, stdio: "pipe", encoding: "utf-8",
-    });
-    return { stdout: stdout || "", stderr: "", exitCode: 0 };
-  } catch (error) {
-    return {
-      stdout: error.stdout || "",
-      stderr: error.stderr || error.message,
-      exitCode: error.status || 1,
-    };
-  }
+  return dockerExec(containerId, command, timeout);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -652,13 +642,20 @@ export function executeCommand(sandboxId, command, timeout = 30000) {
 // ═══════════════════════════════════════════════════════════════
 
 export function snapshot(sandboxId, message) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.snapshot(sandboxId, message);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
-  sandbox.snapshotCount++;
-  const tag = `v0.${sandbox.snapshotCount}.0`;
   try {
+    const tags = execFileSync("git", ["tag", "--list", "v0.*.0"], {
+      cwd: sandbox.path, encoding: "utf-8",
+    });
+    const latest = tags.split("\n").reduce((max, tag) => {
+      const match = /^v0\.(\d+)\.0$/.exec(tag);
+      return match ? Math.max(max, Number(match[1])) : max;
+    }, 0);
+    const tag = `v0.${latest + 1}.0`;
     execSync("git add -A", { cwd: sandbox.path, stdio: "pipe" });
-    execSync(`git commit -m "${message}" --allow-empty`, { cwd: sandbox.path, stdio: "pipe" });
+    execFileSync("git", ["commit", "-m", message, "--allow-empty"], { cwd: sandbox.path, stdio: "pipe" });
     execSync(`git tag ${tag}`, { cwd: sandbox.path, stdio: "pipe" });
     return { success: true, tag, message };
   } catch (error) {
@@ -667,6 +664,7 @@ export function snapshot(sandboxId, message) {
 }
 
 export function rollback(sandboxId, tag) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.rollback(sandboxId, tag);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
   try {
@@ -682,15 +680,18 @@ export function rollback(sandboxId, tag) {
 // ═══════════════════════════════════════════════════════════════
 
 export function getSandboxPath(sandboxId) {
-  return sandboxes.get(sandboxId)?.path || null;
+  return e2b.getSandboxInfo(sandboxId)?.path || sandboxes.get(sandboxId)?.path || null;
 }
 
 export function getSandboxInfo(sandboxId) {
+  const remote = e2b.getSandboxInfo(sandboxId);
+  if (remote) return remote;
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) return null;
   return {
     path: sandbox.path,
-    dockerEnabled: !!sandbox.backendContainerId,
+    dockerEnabled: Boolean(sandbox.backendContainerId || sandbox.frontendContainerId),
+    executionAvailable: Boolean((sandbox.backendContainerId || sandbox.frontendContainerId) && !sandbox.setupError),
     dbType: sandbox.dbType,
     dbContainer: sandbox.dbContainerId?.slice(0, 12),
     backendContainer: sandbox.backendContainerId?.slice(0, 12),
@@ -699,6 +700,7 @@ export function getSandboxInfo(sandboxId) {
 }
 
 export function destroySandbox(sandboxId) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.destroySandbox(sandboxId);
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) return;
 

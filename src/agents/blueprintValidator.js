@@ -1,10 +1,11 @@
+import { agentLog } from "../utils/agentLog.js";
 const MAX_VALIDATION_CYCLES = 2;
 
 /**
  * Blueprint Validator node function
  */
 export async function blueprintValidatorNode(state) {
-  console.log("\n🔍 [Blueprint Validator] Cross-validating architecture...\n");
+  agentLog.log("\n🔍 [Blueprint Validator] Cross-validating architecture...\n");
 
   const { dbSchema, apiEndpoints, frontendPages, entities } = state.blueprint;
   const currentCycles = state.blueprintValidation?.validationCycles || 0;
@@ -15,6 +16,7 @@ export async function blueprintValidatorNode(state) {
 
   if (entities && dbSchema?.tables) {
     const tableNames = new Set();
+    const exactNames = new Set(dbSchema.tables.map(table => table.name.toLowerCase()));
     for (const t of dbSchema.tables) {
       const name = t.name.toLowerCase();
       tableNames.add(name);                          // "todo_items"
@@ -30,7 +32,7 @@ export async function blueprintValidatorNode(state) {
         .toLowerCase();
       const plainName = entity.name.toLowerCase(); // "todoitem"
 
-      const hasTable = tableNames.has(plainName) ||
+      const hasTable = exactNames.has(entity.tableName?.toLowerCase()) || tableNames.has(plainName) ||
         tableNames.has(plainName + "s") ||
         tableNames.has(snakeName) ||
         tableNames.has(snakeName + "s") ||
@@ -187,7 +189,7 @@ export async function blueprintValidatorNode(state) {
   const warnings = issues.filter(i => i.severity === "warning");
 
   if (issues.length === 0) {
-    console.log("   ✅ Blueprint is VALID — all cross-checks passed!");
+    agentLog.log("   ✅ Blueprint is VALID — all cross-checks passed!");
     return {
       blueprintValidation: {
         isValid: true,
@@ -198,24 +200,25 @@ export async function blueprintValidatorNode(state) {
     };
   }
 
-  // If we've exceeded max validation cycles, force proceed
+  // Stop after exhausting validation retries.
   if (currentCycles >= MAX_VALIDATION_CYCLES) {
-    console.log(`   ⚠️ Max validation cycles (${MAX_VALIDATION_CYCLES}) reached. Proceeding with warnings.`);
-    console.log(`   ${errors.length} errors, ${warnings.length} warnings (unresolved)`);
-    issues.forEach(i => console.log(`   ${i.severity === "error" ? "❌" : "⚠️"} ${i.message}`));
+    agentLog.log(`   ⚠️ Max validation cycles (${MAX_VALIDATION_CYCLES}) reached. Stopping with unresolved issues.`);
+    agentLog.log(`   ${errors.length} errors, ${warnings.length} warnings (unresolved)`);
+    issues.forEach(i => agentLog.log(`   ${i.severity === "error" ? "❌" : "⚠️"} ${i.message}`));
     return {
       blueprintValidation: {
-        isValid: true, // Force proceed
+        isValid: false,
         issues: issues,
         validationCycles: currentCycles + 1,
       },
-      currentPhase: "planner",
+      currentPhase: "failed",
+      error: `Blueprint validation failed: ${issues.map(issue => issue.message).join("; ")}`,
     };
   }
 
   // Route back to the right architect step
-  console.log(`   ❌ Found ${errors.length} errors, ${warnings.length} warnings (cycle ${currentCycles + 1}/${MAX_VALIDATION_CYCLES})`);
-  issues.forEach(i => console.log(`   ${i.severity === "error" ? "❌" : "⚠️"} ${i.message}`));
+  agentLog.log(`   ❌ Found ${errors.length} errors, ${warnings.length} warnings (cycle ${currentCycles + 1}/${MAX_VALIDATION_CYCLES})`);
+  issues.forEach(i => agentLog.log(`   ${i.severity === "error" ? "❌" : "⚠️"} ${i.message}`));
 
   return {
     blueprintValidation: {
@@ -233,9 +236,8 @@ export async function blueprintValidatorNode(state) {
 export function blueprintValidatorRouter(state) {
   const validation = state.blueprintValidation;
 
-  if (validation?.isValid) {
-    return "__end__"; // Phase 2 ends here. Phase 3 will route to planner.
-  }
+  if (validation?.isValid) return "plannerAgent";
+  if (state.error) return "__end__";
 
   // Find the highest-priority fix target
   const errors = validation?.issues?.filter(i => i.severity === "error") || [];
@@ -243,7 +245,7 @@ export function blueprintValidatorRouter(state) {
   if (errors.length > 0) {
     // Route to the first error's fix target
     const target = errors[0].fixTarget;
-    console.log(`   🔄 Routing back to ${target} for fixes...\n`);
+    agentLog.log(`   🔄 Routing back to ${target} for fixes...\n`);
     return target;
   }
 
@@ -254,7 +256,7 @@ export function blueprintValidatorRouter(state) {
   const topTarget = Object.entries(targetCounts).sort((a, b) => b[1] - a[1])[0]?.[0];
 
   if (topTarget) {
-    console.log(`   🔄 Routing back to ${topTarget} for fixes...\n`);
+    agentLog.log(`   🔄 Routing back to ${topTarget} for fixes...\n`);
     return topTarget;
   }
 

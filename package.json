@@ -2,12 +2,30 @@
   "name": "codex",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "src/index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js",
+    "start:api": "node src/api/server.js",
+    "token": "node src/api/token.js",
+    "build-control": "node src/api/buildControl.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1198.0",
+    "@google/genai": "^3.12.0",
+    "@langchain/langgraph": "^1.8.2",
+    "@langchain/langgraph-checkpoint": "1.2.3",
+    "dotenv": "^18.0.10",
+    "e2b": "^2.68.0",
+    "express": "^5.2.1",
+    "redis": "4.7.1",
+    "yaml": "^2.9.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

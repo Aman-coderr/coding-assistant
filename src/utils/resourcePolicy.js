@@ -1,0 +1,31 @@
+export class ResourceLimitError extends Error {
+  constructor(message, retryAfter = 60, status = 429) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export function integerSetting(name, fallback, { min = 1, max = 2147483647 } = {}) {
+  const value = Number(process.env[name] || fallback);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer from ${min} to ${max}`);
+  }
+  return value;
+}
+
+export function resourcePolicy() {
+  const enabled = process.env.BUILDS_ENABLED || "true";
+  if (!["true", "false"].includes(enabled)) throw new Error("BUILDS_ENABLED must be true or false");
+  return {
+    enabled: enabled === "true",
+    daily: integerSetting("MAX_BUILDS_PER_USER_PER_DAY", 2),
+    perUser: integerSetting("MAX_CONCURRENT_BUILDS_PER_USER", 1),
+    global: integerSetting("MAX_GLOBAL_CONCURRENT_BUILDS", 2),
+    api: integerSetting("MAX_API_REQUESTS_PER_USER_PER_MINUTE", 120),
+    sandboxBudgetMs: integerSetting("MAX_GLOBAL_SANDBOX_MINUTES_PER_DAY", 120, { max: 100000 }) * 60000,
+    llmTokens: integerSetting("MAX_LLM_TOKENS_PER_BUILD", 120000, { min: 1024 }),
+    llmOutputTokens: integerSetting("MAX_LLM_OUTPUT_TOKENS_PER_CALL", 8192, { min: 256 }),
+    orphanGraceMs: integerSetting("ORPHAN_SANDBOX_GRACE_MS", 120000, { min: 10000 }),
+  };
+}

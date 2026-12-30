@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { agentContext, agentLog } from "./agentLog.js";
 /**
  * gemini.js — Gemini API Wrapper (Fixed Token Tracking)
  * 
@@ -56,14 +58,34 @@ export async function callGemini({
   const fullPrompt = `${systemPrompt}\n\n---\n\nINPUT:\n${userPrompt}\n\n---\n\nIMPORTANT: Respond with ONLY valid JSON. No markdown, no backticks, no explanation outside JSON.`;
 
   let lastError = null;
+  const context = agentContext();
+  const signal = context?.signal;
+  const resources = context?.resources;
   const MAX_RETRIES = 3;
+  let inputEstimate;
+  if (resources) {
+    try {
+      const count = await client.models.countTokens({ model: modelName, contents: fullPrompt, config: { abortSignal: signal } });
+      if (!Number.isSafeInteger(count.totalTokens)) throw new Error("Gemini did not report input token usage");
+      inputEstimate = count.totalTokens;
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) {
+        throw new Error("Gemini rejected authentication. Set GEMINI_API_KEY to a valid Gemini Developer API key.");
+      }
+      throw error;
+    }
+  }
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
+      signal?.throwIfAborted();
+      const maxOutputTokens = resources ? await resources.reserveTokens(inputEstimate) : undefined;
       const response = await client.models.generateContent({
         model: modelName,
         contents: fullPrompt,
         config: {
+          abortSignal: signal,
+          maxOutputTokens,
           responseMimeType: "application/json",
         },
       });
@@ -73,7 +95,12 @@ export async function callGemini({
       // Use actual token counts from API response if available, otherwise estimate
       const usageMetadata = response.usageMetadata;
       const inputTokens = usageMetadata?.promptTokenCount || Math.ceil(fullPrompt.length / 4);
-      const outputTokens = usageMetadata?.candidatesTokenCount || Math.ceil(rawText.length / 4);
+      const outputTokens = (usageMetadata?.candidatesTokenCount ?? Math.ceil(rawText.length / 4))
+        + (usageMetadata?.thoughtsTokenCount || 0);
+      if (resources && Number.isSafeInteger(usageMetadata?.totalTokenCount)) {
+        const observed = Math.max(usageMetadata.totalTokenCount, inputTokens + outputTokens);
+        await resources.settleTokens(inputEstimate + maxOutputTokens * 2 - observed);
+      }
 
       // Gemini 2.5 Flash: $0.15/1M input, $0.60/1M output
       const cost = (inputTokens / 1_000_000) * 0.15 + (outputTokens / 1_000_000) * 0.60;
@@ -87,7 +114,7 @@ export async function callGemini({
         }
         parsed = JSON.parse(cleanText);
       } catch (parseError) {
-        console.error(`[${agentName}] JSON parse failed (attempt ${attempt}):`, rawText.slice(0, 200));
+        agentLog.error(`[${agentName}] JSON parse failed (attempt ${attempt}):`, rawText.slice(0, 200));
         if (attempt === MAX_RETRIES) {
           throw new Error(`JSON_PARSE_FAILED after ${MAX_RETRIES} attempts.`);
         }
@@ -102,13 +129,17 @@ export async function callGemini({
       };
 
     } catch (error) {
+      signal?.throwIfAborted();
       lastError = error;
-      if (error.message?.includes("TOKEN_BUDGET_EXCEEDED")) throw error;
+      if (error.status === 401 || error.status === 403) {
+        throw new Error("Gemini rejected authentication. Set GEMINI_API_KEY to a valid Gemini Developer API key.");
+      }
+      if (/TOKEN_BUDGET_EXCEEDED|LLM_TOKEN_LIMIT|Execution lease lost/.test(error.message || "")) throw error;
       if (attempt === MAX_RETRIES) throw error;
 
       const waitMs = Math.pow(2, attempt) * 1000;
-      console.warn(`[${agentName}] Attempt ${attempt} failed: ${error.message}. Retrying in ${waitMs}ms...`);
-      await new Promise((r) => setTimeout(r, waitMs));
+      agentLog.warn(`[${agentName}] Attempt ${attempt} failed: ${error.message}. Retrying in ${waitMs}ms...`);
+      await delay(waitMs, undefined, { signal });
     }
   }
   throw lastError;

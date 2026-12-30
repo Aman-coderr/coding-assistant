@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 
 const PM_SYSTEM_PROMPT = `You are the PM Agent in an AI software development team.
@@ -10,7 +11,7 @@ GOAL: Analyze the user's project requirement and either:
 
 BOUNDARIES:
 - Max 5-8 clarifying questions (pick the most important ones)
-- Do NOT ask about tech stack — it's fixed: React (Vite) frontend + Express.js backend + PostgreSQL or MongoDB
+- Do NOT ask about tech stack — use React (Vite), Express when a server is needed, and PostgreSQL or MongoDB when persistence on the server is needed
 - Do NOT ask obvious questions. If someone says "todo app", you KNOW it needs CRUD operations
 - Make reasonable assumptions for minor details and state them in the spec
 - Focus questions on BUSINESS LOGIC ambiguity (user roles, permissions, data relationships, workflows)
@@ -40,7 +41,8 @@ FORMAT 2 — When you have enough information to create a spec:
         "userAccess": ["admin", "user"]
       }
     ],
-    "databaseRecommendation": "PostgreSQL or MongoDB",
+    "backendRequired": true,
+    "databaseRecommendation": null,
     "databaseReason": "Why this DB fits",
     "pages": [
       {
@@ -55,13 +57,14 @@ FORMAT 2 — When you have enough information to create a spec:
 }
 
 RULES:
+- Set backendRequired to false for browser-only apps and databaseRecommendation to PostgreSQL, MongoDB, or null based on server-side storage needs.
 - Be concise in questions. No fluff.
 - If the requirement is already detailed enough, go straight to spec_ready.
 - Always include "assumptions" to show what you decided without asking.
 - The spec should be COMPLETE enough for an architect to design the database and APIs from it.`;
 
 export async function pmAgentNode(state) {
-  console.log("\n🤖 [PM Agent] Analyzing requirement...\n");
+  agentLog.log("\n🤖 [PM Agent] Analyzing requirement...\n");
 
   let userPrompt;
 
@@ -92,11 +95,11 @@ export async function pmAgentNode(state) {
   const tokenDelta = makeTokenDelta("pmAgent", result.tokens);
 
   if (response.status === "needs_clarification") {
-    console.log("❓ [PM Agent] Need more info. Questions:");
-    response.questions.forEach((q, i) => console.log(`   ${i + 1}. ${q}`));
+    agentLog.log("❓ [PM Agent] Need more info. Questions:");
+    response.questions.forEach((q, i) => agentLog.log(`   ${i + 1}. ${q}`));
     if (response.assumptions?.length) {
-      console.log("\n   📌 Assumptions made:");
-      response.assumptions.forEach((a) => console.log(`   - ${a}`));
+      agentLog.log("\n   📌 Assumptions made:");
+      response.assumptions.forEach((a) => agentLog.log(`   - ${a}`));
     }
 
     return {
@@ -111,11 +114,11 @@ export async function pmAgentNode(state) {
   }
 
   if (response.status === "spec_ready") {
-    console.log("✅ [PM Agent] Spec ready!");
-    console.log(`   App: ${response.spec.appName}`);
-    console.log(`   Features: ${response.spec.features?.length || 0}`);
-    console.log(`   Pages: ${response.spec.pages?.length || 0}`);
-    console.log(`   DB: ${response.spec.databaseRecommendation}`);
+    agentLog.log("✅ [PM Agent] Spec ready!");
+    agentLog.log(`   App: ${response.spec.appName}`);
+    agentLog.log(`   Features: ${response.spec.features?.length || 0}`);
+    agentLog.log(`   Pages: ${response.spec.pages?.length || 0}`);
+    agentLog.log(`   DB: ${response.spec.databaseRecommendation}`);
 
     return {
       pmStatus: "spec_ready",

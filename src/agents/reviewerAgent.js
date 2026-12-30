@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 import { readFile } from "../utils/sandboxManager.js";
 
@@ -36,12 +37,12 @@ RULES:
 
 export async function reviewerAgentNode(state) {
   const currentCycle = state.reviewResult?.reviewCycle || 0;
-  console.log(`\n🔍 [Reviewer] Reviewing code (cycle ${currentCycle + 1}/3)...\n`);
+  agentLog.log(`\n🔍 [Reviewer] Reviewing code (cycle ${currentCycle + 1}/3)...\n`);
 
   const { currentTask, coderOutput, sandboxId, contextPackage } = state;
 
   if (!currentTask || !coderOutput?.files?.length) {
-    console.log("   ⚠️ Nothing to review");
+    agentLog.log("   ⚠️ Nothing to review");
     return { reviewResult: { verdict: "approved", issues: [], reviewCycle: 0 } };
   }
 
@@ -49,7 +50,7 @@ export async function reviewerAgentNode(state) {
   let codeContent = "";
   for (const file of coderOutput.files) {
     try {
-      const content = readFile(sandboxId, file.path);
+      const content = await readFile(sandboxId, file.path);
       if (content) codeContent += `\n--- ${file.path} ---\n${content}\n`;
     } catch (e) { /* file might not exist */ }
   }
@@ -82,10 +83,10 @@ export async function reviewerAgentNode(state) {
   const issues = review.issues || [];
 
   if (verdict === "approved") {
-    console.log(`   ✅ APPROVED: ${review.summary || "Code looks good"}`);
+    agentLog.log(`   ✅ APPROVED: ${review.summary || "Code looks good"}`);
   } else {
-    console.log(`   ❌ REJECTED: ${review.summary || "Issues found"}`);
-    issues.forEach(i => console.log(`   • ${i}`));
+    agentLog.log(`   ❌ REJECTED: ${review.summary || "Issues found"}`);
+    issues.forEach(i => agentLog.log(`   • ${i}`));
   }
 
   return {

@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * patternExtractor.js — Code Pattern Extractor ⭐ V2 NEW
  * 
@@ -40,30 +41,30 @@ RULES:
 - Be precise enough that another developer can follow it exactly`;
 
 export async function patternExtractorNode(state) {
-  console.log("\n🎨 [Pattern Extractor] Analyzing code patterns...\n");
+  agentLog.log("\n🎨 [Pattern Extractor] Analyzing code patterns...\n");
 
   const { sandboxId } = state;
 
   if (!sandboxId) {
-    console.log("   ⚠️ No sandbox");
+    agentLog.log("   ⚠️ No sandbox");
     return {};
   }
 
   // Read recent code files
-  const allFiles = getFileList(sandboxId);
+  const allFiles = await getFileList(sandboxId);
   const codeFiles = allFiles.filter(f =>
     (f.endsWith(".js") || f.endsWith(".jsx")) && !f.includes("node_modules")
   ).slice(0, 8); // Max 8 files to keep tokens low
 
   if (codeFiles.length === 0) {
-    console.log("   ⚠️ No code files to analyze");
+    agentLog.log("   ⚠️ No code files to analyze");
     return {};
   }
 
   let codeContent = "";
   for (const filePath of codeFiles) {
     try {
-      const content = readFile(sandboxId, filePath);
+      const content = await readFile(sandboxId, filePath);
       if (content) {
         const truncated = content.split("\n").slice(0, 40).join("\n");
         codeContent += `\n--- ${filePath} ---\n${truncated}\n`;
@@ -81,9 +82,9 @@ export async function patternExtractorNode(state) {
 
   const patterns = result.parsed;
 
-  console.log("   Extracted patterns:");
+  agentLog.log("   Extracted patterns:");
   for (const [key, value] of Object.entries(patterns)) {
-    if (value) console.log(`   • ${key}: ${value}`);
+    if (value) agentLog.log(`   • ${key}: ${value}`);
   }
 
   return {

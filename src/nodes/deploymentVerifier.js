@@ -1,291 +1,215 @@
-/**
- * deploymentVerifier.js — Verify docker-compose works
- * 
- * FIXES:
- * 1. Captures full build output (stdout + stderr)
- * 2. Ensures env vars are available during build via .env file
- * 3. Max 2 verification attempts, then presents project regardless
- *    (user can fix Dockerfiles manually — code is still usable)
- */
-
-import { execSync } from "child_process";
-import { getSandboxPath, readFile } from "../utils/sandboxManager.js";
-import fs from "fs";
-import path from "path";
-
-const BACKEND_PORT = 15000;
-const FRONTEND_PORT = 15173;
-const DB_PORT = 15432;
+import { agentLog } from "../utils/agentLog.js";
+import { verifyPreview } from "../utils/e2bSandbox.js";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { parse, stringify } from "yaml";
+import { getSandboxInfo, getSandboxPath } from "../utils/sandboxManager.js";
 
 export async function deploymentVerifierNode(state) {
-  // Track verification attempts
-  const attempts = state.deploymentAttempts || 0;
+  const attempts = (state.deploymentAttempts || 0) + 1;
+  const sandboxPath = getSandboxPath(state.sandboxId);
+  const outputs = [];
+  const reservations = [];
+  let runCompose;
+  let started = false;
 
-  if (attempts >= 2) {
-    console.log("\n🚀 [Deployment Verifier] Max attempts reached. Presenting project as-is.\n");
+  try {
+    if (!sandboxPath) throw new Error("Deployment verification requires a sandbox");
+    if (getSandboxInfo(state.sandboxId)?.provider === "e2b") {
+      const preview = await verifyPreview(state.sandboxId);
+      return {
+        deploymentAttempts: attempts,
+        deploymentConfig: { provider: "e2b", ...preview },
+        sandboxMetadata: getSandboxInfo(state.sandboxId),
+        executionResult: { result: "pass", output: "Sandbox services passed HTTP readiness checks", errors: "" },
+      };
+    }
+    const filename = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"]
+      .find(name => fs.existsSync(path.join(sandboxPath, name)));
+    if (!filename) throw new Error("No Compose file found");
+
+    const compose = ["docker", "compose"];
+    try {
+      run(sandboxPath, compose, ["version"], 10000);
+    } catch {
+      compose.splice(0, compose.length, "docker-compose");
+      run(sandboxPath, compose, ["version"], 10000);
+    }
+    runCompose = (args, timeout) => run(sandboxPath, compose, ["-f", filename, ...args], timeout);
+
+    const composePath = path.join(sandboxPath, filename);
+    const config = parse(fs.readFileSync(composePath, "utf8"), { merge: true });
+    const services = config?.services || {};
+    const needsBackend = state.clarifiedSpec?.backendRequired !== false;
+    if (!services.frontend || (needsBackend && !services.backend)) {
+      throw new Error("Compose must define the application services required by the blueprint");
+    }
+    if (!needsBackend && (services.backend || services.db)) {
+      throw new Error("Frontend-only Compose files must omit backend and database services");
+    }
+
+    const urls = {};
+    for (const [name, service] of Object.entries(services)) {
+      const ports = [];
+      for (const mapping of service.ports || []) {
+        const port = typeof mapping === "object"
+          ? { ...mapping }
+          : parseShortPort(mapping);
+        const published = await reservePort(reservations);
+        if (!urls[name] && (!port.protocol || port.protocol === "tcp")) {
+          urls[name] = `http://127.0.0.1:${published}`;
+        }
+        ports.push({ ...port, published: String(published), host_ip: "127.0.0.1" });
+      }
+      if (ports.length) service.ports = ports;
+    }
+    if (!urls.frontend || (needsBackend && !urls.backend)) {
+      throw new Error("Each application service must publish a TCP port");
+    }
+
+    const mongo = state.blueprint?.dbSchema?.databaseType === "MongoDB"
+      || /(^|\/)mongo([:@]|$)/.test(services.db?.image || "");
+    if (needsBackend) {
+      const apiUrl = `${urls.backend}/api`;
+      const rootEnv = path.join(sandboxPath, ".env");
+      if (!fs.existsSync(rootEnv)) {
+        const databaseUrl = mongo ? "mongodb://db:27017/appdb" : "postgresql://postgres:postgres@db:5432/appdb";
+        fs.writeFileSync(rootEnv, [
+          `DATABASE_URL=${databaseUrl}`,
+          "JWT_SECRET=dev-secret-change-in-production",
+          "PORT=5000",
+          "NODE_ENV=production",
+          "",
+        ].join("\n"));
+      }
+      setEnvValue(rootEnv, "VITE_API_URL", apiUrl);
+      if (services.frontend.build && typeof services.frontend.build === "object") {
+        const args = services.frontend.build.args || {};
+        if (Array.isArray(args)) {
+          services.frontend.build.args = [...args.filter(arg => !/^VITE_API_URL(?:=|$)/.test(arg)), `VITE_API_URL=${apiUrl}`];
+        } else {
+          services.frontend.build.args = { ...args, VITE_API_URL: apiUrl };
+        }
+      }
+      setEnvValue(path.join(sandboxPath, "frontend", ".env"), "VITE_API_URL", apiUrl);
+    }
+
+    fs.writeFileSync(composePath, stringify(config));
+
+    agentLog.log("Building Compose services...");
+    runCompose(["build"], 300000);
+    outputs.push("Compose build succeeded");
+
+    await releasePorts(reservations);
+    started = true;
+    runCompose(["up", "-d"], 60000);
+    outputs.push("Compose services started");
+
+    if (needsBackend) {
+      const backend = await waitForEndpoint(urls.backend, ["/api/health", "/health", "/api", "/"]);
+      if (!backend) throw new Error(`Backend failed its HTTP check at ${urls.backend}`);
+      outputs.push(`Backend responded at ${backend}`);
+    }
+
+    const frontend = await waitForEndpoint(urls.frontend, ["/"]);
+    if (!frontend) throw new Error(`Frontend failed its HTTP check at ${urls.frontend}`);
+    outputs.push(`Frontend responded at ${frontend}`);
+
+    if (services.db) {
+      const probe = mongo
+        ? ["mongosh", "--quiet", "--eval", "db.runCommand({ping:1})"]
+        : ["pg_isready", "-U", "postgres"];
+      runCompose(["exec", "-T", "db", ...probe], 10000);
+      outputs.push("Database is ready");
+    }
+
     return {
       deploymentAttempts: attempts,
-      executionResult: { result: "pass", output: "Skipped — max verification attempts reached. Project code is complete, docker-compose may need manual fixes.", errors: "" },
+      deploymentConfig: { composeCommand: compose.join(" "), filename, urls },
+      executionResult: { result: "pass", output: outputs.join("\n"), errors: "" },
     };
-  }
-
-  console.log(`\n🚀 [Deployment Verifier] Testing docker-compose (attempt ${attempts + 1}/2)...\n`);
-
-  const sandboxPath = getSandboxPath(state.sandboxId);
-
-  if (!sandboxPath) {
-    console.log("   ❌ No sandbox path — skipping verification");
-    return {
-      deploymentAttempts: attempts + 1,
-      executionResult: { result: "pass", output: "Skipped — no sandbox", errors: "" },
-    };
-  }
-
-  const composePath = path.join(sandboxPath, "docker-compose.yml");
-  if (!fs.existsSync(composePath)) {
-    console.log("   ❌ docker-compose.yml not found — skipping verification");
-    return {
-      deploymentAttempts: attempts + 1,
-      executionResult: { result: "pass", output: "Skipped — no docker-compose.yml", errors: "" },
-    };
-  }
-
-  const outputs = [];
-  const errors = [];
-
-  try {
-    // ─── Prep: Patch ports and ensure .env ──────────────────
-
-    patchComposePorts(composePath);
-    ensureEnvForBuild(sandboxPath);
-
-    // ─── Step 1: Build ──────────────────────────────────────
-
-    console.log("   📦 Building containers (this may take a minute)...");
-    const buildResult = runInSandbox(sandboxPath, "docker-compose build --no-cache 2>&1", 300000);
-
-    if (buildResult.exitCode !== 0) {
-      const fullLog = (buildResult.stdout + "\n" + buildResult.stderr).trim();
-      const lastLines = fullLog.split("\n").slice(-20).join("\n");
-      console.log("   ❌ Build failed. Last 20 lines:");
-      console.log(lastLines);
-      errors.push(`Docker build failed. Last 20 lines:\n${lastLines}`);
-      return buildVerifyResult(false, outputs, errors, attempts + 1);
-    }
-    outputs.push("✓ Docker build successful");
-
-    // ─── Step 2: Start ──────────────────────────────────────
-
-    console.log("   🚀 Starting services...");
-    // Stop any previous run first
-    runInSandbox(sandboxPath, "docker-compose down 2>&1", 15000);
-
-    const upResult = runInSandbox(sandboxPath, "docker-compose up -d 2>&1", 60000);
-    if (upResult.exitCode !== 0) {
-      const fullLog = (upResult.stdout + "\n" + upResult.stderr).trim();
-      errors.push(`Docker compose up failed:\n${fullLog.slice(-500)}`);
-      return buildVerifyResult(false, outputs, errors, attempts + 1);
-    }
-    outputs.push("✓ Services started");
-
-    // ─── Step 3: Wait ───────────────────────────────────────
-
-    console.log("   ⏳ Waiting 20 seconds for services...");
-    await sleep(20000);
-
-    const psResult = runInSandbox(sandboxPath, "docker-compose ps 2>&1", 10000);
-    console.log(psResult.stdout);
-
-    // ─── Step 4: Test backend ───────────────────────────────
-
-    console.log(`   🔍 Testing backend at localhost:${BACKEND_PORT}...`);
-    let backendOk = false;
-
-    for (const testPath of ["/api/health", "/api", "/health", "/"]) {
-      const result = testEndpoint(`http://localhost:${BACKEND_PORT}${testPath}`, 5000);
-      if (result.success) {
-        outputs.push(`✓ Backend responds at ${testPath}: ${result.status}`);
-        backendOk = true;
-        break;
+  } catch (error) {
+    if (started) {
+      try {
+        runCompose(["down"], 15000);
+      } catch (cleanupError) {
+        agentLog.warn(`Compose cleanup failed: ${cleanupError.message}`);
       }
     }
-
-    if (!backendOk) {
-      const logs = runInSandbox(sandboxPath, "docker-compose logs --tail=30 backend 2>&1", 10000);
-      console.log("   Backend logs:");
-      console.log(logs.stdout.slice(-500));
-      errors.push(`Backend not responding. Logs:\n${logs.stdout.slice(-300)}`);
-    }
-
-    // ─── Step 5: Test frontend ──────────────────────────────
-
-    console.log(`   🔍 Testing frontend at localhost:${FRONTEND_PORT}...`);
-    const frontendTest = testEndpoint(`http://localhost:${FRONTEND_PORT}`, 10000);
-
-    if (frontendTest.success) {
-      outputs.push(`✓ Frontend responds: ${frontendTest.status}`);
-    } else {
-      const logs = runInSandbox(sandboxPath, "docker-compose logs --tail=30 frontend 2>&1", 10000);
-      console.log("   Frontend logs:");
-      console.log(logs.stdout.slice(-500));
-      errors.push(`Frontend not responding. Logs:\n${logs.stdout.slice(-300)}`);
-    }
-
-    // ─── Step 6: Test DB ────────────────────────────────────
-
-    console.log("   🔍 Testing database...");
-    const dbTest = runInSandbox(sandboxPath, "docker-compose exec -T db pg_isready -U postgres 2>&1", 10000);
-    if (dbTest.exitCode === 0) {
-      outputs.push("✓ Database accepting connections");
-    } else {
-      outputs.push("⚠ Database check inconclusive");
-    }
-
-    // ─── Result ─────────────────────────────────────────────
-
-    const passed = errors.length === 0;
-
-    if (passed) {
-      console.log("\n   ✅ DEPLOYMENT VERIFIED!");
-      console.log(`   🌐 Backend:  http://localhost:${BACKEND_PORT}`);
-      console.log(`   🌐 Frontend: http://localhost:${FRONTEND_PORT}`);
-    } else {
-      console.log("\n   ❌ Deployment has issues.");
-      runInSandbox(sandboxPath, "docker-compose down 2>&1", 15000);
-    }
-
-    return buildVerifyResult(passed, outputs, errors, attempts + 1);
-
-  } catch (e) {
-    try { runInSandbox(sandboxPath, "docker-compose down 2>&1", 15000); } catch (err) { }
-    errors.push(`Verification error: ${e.message}`);
-    return buildVerifyResult(false, outputs, errors, attempts + 1);
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// HELPERS
-// ═══════════════════════════════════════════════════════════════
-
-function ensureEnvForBuild(sandboxPath) {
-  // Create root .env with default values for docker-compose
-  const rootEnv = path.join(sandboxPath, ".env");
-  if (!fs.existsSync(rootEnv)) {
-    fs.writeFileSync(rootEnv, [
-      "DATABASE_URL=postgresql://postgres:postgres@db:5432/appdb",
-      "JWT_SECRET=dev-secret-change-in-production",
-      "PORT=5000",
-      "NODE_ENV=production",
-      "VITE_API_URL=http://localhost:15000/api",
-    ].join("\n") + "\n");
-    console.log("   📝 Created root .env for docker-compose");
-  }
-
-  // Ensure backend .env exists
-  const backendEnv = path.join(sandboxPath, "backend", ".env");
-  if (!fs.existsSync(backendEnv)) {
-    fs.writeFileSync(backendEnv, [
-      "DATABASE_URL=postgresql://postgres:postgres@db:5432/appdb",
-      "JWT_SECRET=dev-secret-change-in-production",
-      "PORT=5000",
-      "NODE_ENV=production",
-    ].join("\n") + "\n");
-  }
-
-  // Ensure frontend .env exists
-  const frontendEnv = path.join(sandboxPath, "frontend", ".env");
-  if (!fs.existsSync(frontendEnv)) {
-    fs.writeFileSync(frontendEnv, [
-      "VITE_API_URL=http://localhost:15000/api",
-    ].join("\n") + "\n");
-  }
-}
-
-function patchComposePorts(composePath) {
-  let content = fs.readFileSync(composePath, "utf-8");
-
-  // Replace port mappings with high ports
-  const portReplacements = [
-    [/["']?5432:5432["']?/g, `"${DB_PORT}:5432"`],
-    [/["']?5000:5000["']?/g, `"${BACKEND_PORT}:5000"`],
-    [/["']?5173:5173["']?/g, `"${FRONTEND_PORT}:5173"`],
-    [/["']?3000:3000["']?/g, `"${FRONTEND_PORT}:3000"`],
-    [/["']?5001:5001["']?/g, `"${BACKEND_PORT}:5001"`],
-  ];
-
-  for (const [pattern, replacement] of portReplacements) {
-    content = content.replace(pattern, replacement);
-  }
-
-  // Ensure env_file is set for backend service
-  if (!content.includes("env_file") && content.includes("backend:")) {
-    content = content.replace(
-      /(backend:[\s\S]*?)(ports:)/,
-      "$1env_file:\n      - ./backend/.env\n    $2"
-    );
-  }
-
-  fs.writeFileSync(composePath, content);
-  console.log(`   📝 Patched docker-compose.yml → ports ${BACKEND_PORT}, ${FRONTEND_PORT}, ${DB_PORT}`);
-}
-
-function runInSandbox(sandboxPath, command, timeout = 30000) {
-  try {
-    const stdout = execSync(command, {
-      cwd: sandboxPath,
-      timeout,
-      stdio: "pipe",
-      encoding: "utf-8",
-    });
-    return { stdout: stdout || "", stderr: "", exitCode: 0 };
-  } catch (error) {
+    const message = `Deployment verification failed: ${error.message}`;
     return {
-      stdout: error.stdout || "",
-      stderr: error.stderr || error.message,
-      exitCode: error.status || 1,
+      deploymentAttempts: attempts,
+      executionResult: { result: "fail", output: outputs.join("\n"), errors: message },
+      error: message,
     };
+  } finally {
+    await releasePorts(reservations);
   }
 }
 
-function testEndpoint(url, timeout = 10000) {
+function setEnvValue(envPath, name, value) {
+  const contents = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
+  const pattern = new RegExp(`^${name}=.*$`, "gm");
+  const setting = `${name}=${value}`;
+  fs.writeFileSync(envPath, pattern.test(contents)
+    ? contents.replace(pattern, setting)
+    : `${contents.trimEnd()}${contents.trim() ? "\n" : ""}${setting}\n`);
+}
+
+function parseShortPort(mapping) {
+  const [address, protocol = "tcp"] = String(mapping).split("/");
+  const target = Number(address.split(":").at(-1));
+  if (!Number.isInteger(target) || target < 1 || target > 65535) {
+    throw new Error(`Unsupported Compose port mapping: ${mapping}`);
+  }
+  return { target, protocol };
+}
+
+function reservePort(reservations) {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      reservations.push(server);
+      resolve(server.address().port);
+    });
+  });
+}
+
+async function releasePorts(reservations) {
+  await Promise.all(reservations.splice(0).map(server => new Promise(resolve => server.close(resolve))));
+}
+
+function run(cwd, [program, ...prefix], args, timeout) {
   try {
-    const result = execSync(
-      `curl -s -o /tmp/curl_body -w "%{http_code}" --max-time ${Math.floor(timeout / 1000)} "${url}"`,
-      { encoding: "utf-8", timeout: timeout + 2000, stdio: "pipe" }
-    );
-    const status = parseInt(result.trim());
-    let body = "";
-    try { body = execSync("cat /tmp/curl_body", { encoding: "utf-8", stdio: "pipe" }); } catch (e) { }
-    return { success: status >= 200 && status < 500, status, body };
-  } catch (e) {
-    return { success: false, status: 0, body: e.message };
+    return execFileSync(program, [...prefix, ...args], { cwd, timeout, encoding: "utf8", stdio: "pipe" });
+  } catch (error) {
+    const detail = [error.stdout, error.stderr].filter(Boolean).join("\n").trim();
+    throw new Error(detail ? detail.slice(-1500) : error.message);
   }
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+async function waitForEndpoint(origin, paths) {
+  const deadline = Date.now() + 20000;
+  do {
+    for (const route of paths) {
+      const url = new URL(route, origin);
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
+        await response.body?.cancel();
+        if (response.ok) return url.href;
+      } catch {
+        // The container may still be starting.
+      }
+    }
+    if (Date.now() < deadline) await delay(500);
+  } while (Date.now() < deadline);
+  return null;
 }
 
-function buildVerifyResult(passed, outputs, errors, attempts) {
-  console.log(`\n   ${passed ? "✅" : "❌"} Deployment ${passed ? "VERIFIED" : "FAILED"}`);
-  outputs.forEach(o => console.log(`   ${o}`));
-  if (errors.length) errors.forEach(e => console.log(`   ❌ ${e}`));
-
-  return {
-    deploymentAttempts: attempts,
-    executionResult: {
-      result: passed ? "pass" : "fail",
-      output: outputs.join("\n"),
-      errors: errors.join("\n"),
-    },
-  };
-}
-
-/**
- * Router: pass → presentToUser, fail (under 2 attempts) → debuggerAgent, fail (2+ attempts) → presentToUser anyway
- */
 export function deploymentVerifierRouter(state) {
-  if (state.executionResult?.result === "pass") return "presentToUser";
-  if ((state.deploymentAttempts || 0) >= 2) return "presentToUser"; // Give up, show project anyway
-  return "debuggerAgent";
+  return state.executionResult?.result === "pass" && !state.error ? "presentToUser" : "__end__";
 }

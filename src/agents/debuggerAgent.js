@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * debuggerAgent.js — Debugger Agent
  * 
@@ -36,14 +37,14 @@ RULES:
 
 export async function debuggerAgentNode(state) {
   const debugState = state.debugState || { tier: 1, attempts: 0, maxAttempts: 3, rollbackAttempted: false };
-  console.log(`\n🐛 [Debugger] Analyzing error (Tier ${debugState.tier}, Attempt ${debugState.attempts + 1})...\n`);
+  agentLog.log(`\n🐛 [Debugger] Analyzing error (Tier ${debugState.tier}, Attempt ${debugState.attempts + 1})...\n`);
 
   const { currentTask, executionResult, sandboxId } = state;
   const errors = executionResult?.errors || "Unknown error";
 
   // Tier 2.5: Rollback attempt
   if (debugState.tier === 2 && debugState.attempts >= 2 && !debugState.rollbackAttempted) {
-    console.log("   🔄 Tier 2.5: Attempting rollback to last good snapshot...");
+    agentLog.log("   🔄 Tier 2.5: Attempting rollback to last good snapshot...");
 
     // Find last successful task's tag
     const taskStatuses = state.taskStatuses || {};
@@ -52,11 +53,11 @@ export async function debuggerAgentNode(state) {
       .map(([id]) => id);
 
     if (doneTasks.length > 0) {
-      const lastGoodTag = `v0.${doneTasks.length}.0`;
-      const rbResult = rollback(sandboxId, lastGoodTag);
+      const lastGoodTag = state.lastSnapshotTag || `v0.${doneTasks.length}.0`;
+      const rbResult = await rollback(sandboxId, lastGoodTag);
 
       if (rbResult.success) {
-        console.log(`   ✅ Rolled back to ${lastGoodTag}. Retrying task from scratch.`);
+        agentLog.log(`   ✅ Rolled back to ${lastGoodTag}. Retrying task from scratch.`);
         return {
           debugState: { ...debugState, rollbackAttempted: true, tier: 1, attempts: 0 },
           reviewResult: { verdict: "", issues: [], reviewCycle: 0 },
@@ -65,7 +66,7 @@ export async function debuggerAgentNode(state) {
       }
     }
 
-    console.log("   ⚠️ Rollback failed or no good snapshots. Escalating to human.");
+    agentLog.log("   ⚠️ Rollback failed or no good snapshots. Escalating to human.");
     return {
       debugState: { ...debugState, rollbackAttempted: true, tier: 3 },
     };
@@ -73,7 +74,7 @@ export async function debuggerAgentNode(state) {
 
   // Tier 3: Escalate to human
   if (debugState.tier >= 3 || (debugState.tier === 2 && debugState.attempts >= 2)) {
-    console.log("   🆘 Escalating to human — debugger exhausted all options");
+    agentLog.log("   🆘 Escalating to human — debugger exhausted all options");
     return {
       debugState: { ...debugState, tier: 3 },
     };
@@ -86,14 +87,14 @@ export async function debuggerAgentNode(state) {
   const failingFiles = currentTask?.filesToCreate || [];
   for (const filePath of failingFiles) {
     try {
-      const content = readFile(sandboxId, filePath);
+      const content = await readFile(sandboxId, filePath);
       if (content) contextFiles += `\n--- ${filePath} ---\n${content}\n`;
     } catch (e) { /* file might not exist */ }
   }
 
   // Tier 2: Also read dependency files and nearby files
   if (debugState.tier >= 2) {
-    const allFiles = getFileList(sandboxId);
+    const allFiles = await getFileList(sandboxId);
     const relatedFiles = allFiles.filter(f => {
       const isJS = f.endsWith(".js") || f.endsWith(".jsx");
       const notNodeModules = !f.includes("node_modules");
@@ -103,7 +104,7 @@ export async function debuggerAgentNode(state) {
 
     for (const filePath of relatedFiles) {
       try {
-        const content = readFile(sandboxId, filePath);
+        const content = await readFile(sandboxId, filePath);
         if (content) {
           const truncated = content.split("\n").slice(0, 50).join("\n");
           contextFiles += `\n--- ${filePath} (context) ---\n${truncated}\n`;
@@ -123,9 +124,9 @@ export async function debuggerAgentNode(state) {
   });
 
   const debug = result.parsed;
-  console.log(`   🔍 Root cause: ${debug.rootCause}`);
-  console.log(`   🔧 Fix: ${debug.fix}`);
-  console.log(`   📊 Confidence: ${debug.confidence}`);
+  agentLog.log(`   🔍 Root cause: ${debug.rootCause}`);
+  agentLog.log(`   🔧 Fix: ${debug.fix}`);
+  agentLog.log(`   📊 Confidence: ${debug.confidence}`);
 
   // Promote to next tier if low confidence or multiple attempts
   const newAttempts = debugState.attempts + 1;

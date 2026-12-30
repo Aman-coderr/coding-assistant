@@ -1,0 +1,22 @@
+{
+  "name": "devforge-ai-cli",
+  "version": "0.1.0",
+  "description": "Terminal client for the DevForge AI coding service",
+  "type": "module",
+  "bin": {
+    "devforge": "./src/index.js"
+  },
+  "files": [
+    "src/*.js"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "yauzl": "^3.4.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

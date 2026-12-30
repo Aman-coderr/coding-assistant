@@ -114,6 +114,26 @@ export const AgentState = Annotation.Root({
     default: () => "",
   }),
 
+  sandboxMetadata: Annotation({
+    reducer: (_, value) => value,
+    default: () => null,
+  }),
+
+  workspaceBackup: Annotation({
+    reducer: (_, value) => value ?? null,
+    default: () => null,
+  }),
+
+  taskAttempts: Annotation({
+    reducer: (_, value) => value ?? null,
+    default: () => null,
+  }),
+
+  lastSnapshotTag: Annotation({
+    reducer: (_, value) => value,
+    default: () => "",
+  }),
+
   sandboxHealthy: Annotation({
     reducer: (_, y) => y ?? false,
     default: () => false,

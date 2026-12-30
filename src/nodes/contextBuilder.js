@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * contextBuilder.js — Smart Context Builder
  * 
@@ -9,13 +10,13 @@
 
 import { readFile } from "../utils/sandboxManager.js";
 
-export function contextBuilderNode(state) {
-  console.log("\n📦 [Context Builder] Assembling context for Coder...\n");
+export async function contextBuilderNode(state) {
+  agentLog.log("\n📦 [Context Builder] Assembling context for Coder...\n");
 
   const { currentTask, blueprint, fileRegistry, projectPatterns, sandboxId, clarifiedSpec, taskStatuses } = state;
 
   if (!currentTask) {
-    console.log("   ⚠️ No current task");
+    agentLog.log("   ⚠️ No current task");
     return { contextPackage: null };
   }
 
@@ -121,7 +122,7 @@ export function contextBuilderNode(state) {
       );
       if (templateEntry && sandboxId) {
         try {
-          const content = readFile(sandboxId, templateEntry.path);
+          const content = await readFile(sandboxId, templateEntry.path);
           if (content) {
             // Send first 60 lines as template
             const lines = content.split("\n");
@@ -139,12 +140,12 @@ export function contextBuilderNode(state) {
 
   const contextStr = JSON.stringify(context);
   const estimatedTokens = Math.ceil(contextStr.length / 4);
-  console.log(`   📊 Context size: ~${estimatedTokens} tokens`);
-  console.log(`   📄 Files to create: ${context.task.filesToCreate.join(", ")}`);
-  console.log(`   🔗 Dependencies: ${Object.keys(context.dependencyInterfaces).length} interfaces`);
-  if (context.dbSchema) console.log(`   🗄️  Schema: ${context.dbSchema.tables?.length} tables (filtered)`);
-  if (context.apiEndpoints) console.log(`   🔌 APIs: ${context.apiEndpoints.length} endpoints (filtered)`);
-  if (context.templateFile) console.log(`   📝 Template: ${context.templateFile.path}`);
+  agentLog.log(`   📊 Context size: ~${estimatedTokens} tokens`);
+  agentLog.log(`   📄 Files to create: ${context.task.filesToCreate.join(", ")}`);
+  agentLog.log(`   🔗 Dependencies: ${Object.keys(context.dependencyInterfaces).length} interfaces`);
+  if (context.dbSchema) agentLog.log(`   🗄️  Schema: ${context.dbSchema.tables?.length} tables (filtered)`);
+  if (context.apiEndpoints) agentLog.log(`   🔌 APIs: ${context.apiEndpoints.length} endpoints (filtered)`);
+  if (context.templateFile) agentLog.log(`   📝 Template: ${context.templateFile.path}`);
 
   return { contextPackage: context };
 }

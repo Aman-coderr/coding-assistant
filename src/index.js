@@ -1,3 +1,4 @@
+import { createAgentRunner, normalizeAnswer } from "./agentRunner.js";
 /**
  * index.js — Main Entry Point
  * 
@@ -20,6 +21,10 @@
  */
 
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { destroySandbox, e2bSettings, exportProject, limitPreviewLifetime } from "./utils/e2bSandbox.js";
 import * as readline from "readline";
 import { initGemini } from "./utils/gemini.js";
 import { printTokenSummary } from "./utils/tokenTracker.js";
@@ -33,9 +38,10 @@ function askUser(question) {
     output: process.stdout,
   });
   return new Promise((resolve) => {
+    rl.once("close", () => resolve(null));
     rl.question(question, (answer) => {
-      rl.close();
       resolve(answer.trim());
+      rl.close();
     });
   });
 }
@@ -121,6 +127,7 @@ function printBlueprint(blueprint, validation) {
 // ─── MAIN ───────────────────────────────────────────────────
 
 async function main() {
+  e2bSettings();
   printBanner();
 
   // 1. Initialize Gemini
@@ -136,6 +143,14 @@ async function main() {
   // 2. Create checkpointer
   const checkpointer = await createCheckpointer();
 
+  try {
+    await run(checkpointer);
+  } finally {
+    await checkpointer.end?.();
+  }
+}
+
+async function run(checkpointer) {
   // 3. Build graph
   const graph = buildGraph({ checkpointer });
 
@@ -149,10 +164,11 @@ async function main() {
   if (resumeIndex !== -1) {
     // Resume mode: node src/index.js --resume <thread-id>
     threadId = args[resumeIndex + 1];
-    if (!threadId) {
+    if (!/^[a-z0-9-]{1,255}$/.test(threadId || "")) {
       console.log("  ❌ Usage: node src/index.js --resume <thread-id>");
       console.log("  Thread IDs are printed when you start a project.");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     isResume = true;
     requirement = ""; // Not needed — state already has it
@@ -173,54 +189,72 @@ async function main() {
 
     if (!requirement) {
       console.log("  No requirement provided. Exiting.");
-      process.exit(0);
+      return;
     }
 
-    threadId = `project-${Date.now()}`;
+    threadId = `project-${randomUUID()}`;
     console.log(`\n  📝 Requirement: "${requirement}"`);
     console.log(`  🧵 Thread ID: ${threadId}  (save this to resume if needed)\n`);
     console.log("─".repeat(60));
   }
 
-  // 5. Run the graph
-  const config = {
-    configurable: {
-      thread_id: threadId,
-    },
-    recursionLimit: 500,
-  };
-
+  // 5. Run the graph and answer existing clarification prompts.
+  const runner = createAgentRunner(graph);
   try {
-    let finalState;
-
     if (isResume) {
-      // Resume — first get the saved state to find sandboxId
-      const savedState = await graph.getState(config);
-
-      if (savedState?.values?.sandboxId) {
-        console.log(`  📦 Found sandbox: ${savedState.values.sandboxId}`);
-
-        // Reconnect Docker containers to existing sandbox folder
-        const { reconnectSandbox } = await import("./utils/sandboxManager.js");
-        const reconnected = await reconnectSandbox(savedState.values.sandboxId);
-
-        if (!reconnected) {
-          console.log("  ❌ Could not reconnect sandbox. Start a fresh run.");
-          process.exit(1);
+      const checkpoint = await runner.checkpoint(threadId);
+      if (!checkpoint.values.userRequirement) throw new Error(`No checkpoint found for thread ${threadId}`);
+      if (!checkpoint.next.length) {
+        if (checkpoint.values.error) throw new Error(checkpoint.values.error);
+        console.log("This thread has already finished.");
+        return;
+      }
+    }
+    const args = { threadId, requirement, tokenBudget: Number(process.env.TOKEN_BUDGET || "2"), logger: console };
+    let result = await runner.run(args);
+    while (result.question) {
+      const question = result.question;
+      console.log(question.questions.join("\n"));
+      let answer;
+      if (question.kind === "escalation") {
+        const choice = await askUser("Choose guide, skip, or simplify: ");
+        if (choice === null) return;
+        const guidance = choice === "guide" ? await askUser("Your guidance: ") : undefined;
+        if (guidance === null) return;
+        answer = { choice, guidance };
+      } else {
+        answer = await askUser("Your answers: ");
+        if (answer === null) return;
+      }
+      const normalized = normalizeAnswer(question, answer);
+      if (normalized === null) {
+        console.log("Please enter a valid answer.");
+        continue;
+      }
+      result = await runner.run({ ...args, response: { id: question.id, answer: normalized } });
+    }
+    if (result.interrupted) throw new Error(result.interrupted);
+    const finalState = result.state;
+    if (finalState.error) {
+      if (finalState.sandboxMetadata?.provider === "e2b") {
+        await destroySandbox(finalState.sandboxId).catch(() => console.warn("Sandbox cleanup deferred to E2B expiration"));
+      }
+      throw new Error(finalState.error);
+    }
+    if (finalState.sandboxMetadata?.provider === "e2b") {
+      const exportDir = path.resolve(process.env.SANDBOX_DIR || "sandboxes");
+      const archive = path.join(exportDir, `${finalState.sandboxId}.zip`);
+      try {
+        await mkdir(exportDir, { recursive: true });
+        await writeFile(archive, await exportProject(finalState.sandboxId), { flag: "wx", mode: 0o600 });
+        console.log(`  Project ZIP saved to ${archive}`);
+      } finally {
+        if (finalState.deploymentConfig?.public) {
+          await limitPreviewLifetime(finalState.sandboxId);
+        } else {
+          await destroySandbox(finalState.sandboxId);
         }
       }
-
-      // Now resume the graph
-      finalState = await graph.invoke(null, config);
-    } else {
-      // New project — invoke with initial state
-      finalState = await graph.invoke(
-        {
-          userRequirement: requirement,
-          tokenBudget: parseFloat(process.env.TOKEN_BUDGET || "2.0"),
-        },
-        config
-      );
     }
 
     // 6. Display results
@@ -249,14 +283,14 @@ async function main() {
     }
 
     // Phase 3 output: Sandbox
-    if (finalState.sandboxId) {
+    if (finalState.sandboxId && finalState.sandboxMetadata?.provider !== "e2b") {
       console.log(`\n  📦 Sandbox: ${finalState.sandboxId}`);
       console.log(`  🏥 Healthy: ${finalState.sandboxHealthy ? "✅ Yes" : "❌ No"}`);
 
       // Show files in sandbox
       try {
         const { getFileList } = await import("./utils/sandboxManager.js");
-        const files = getFileList(finalState.sandboxId);
+        const files = await getFileList(finalState.sandboxId);
         console.log(`  📂 Files created: ${files.length}`);
         files.slice(0, 15).forEach(f => console.log(`     ${f}`));
         if (files.length > 15) console.log(`     ... and ${files.length - 15} more`);
@@ -267,7 +301,9 @@ async function main() {
       console.log("\n  ⚠️ No output generated.");
     }
 
-    console.log("\n  ✅ Done! Check the sandbox for your generated project.\n");
+    console.log(finalState.sandboxMetadata?.provider === "e2b"
+      ? "\n  ✅ Done! Your generated project is in the downloaded ZIP.\n"
+      : "\n  ✅ Done! Check the sandbox for your generated project.\n");
 
     // 7. Token usage summary
     printTokenSummary(finalState.tokenUsage);
@@ -281,8 +317,11 @@ async function main() {
         console.error(error.stack);
       }
     }
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

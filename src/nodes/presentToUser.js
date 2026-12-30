@@ -1,33 +1,36 @@
+import { agentLog } from "../utils/agentLog.js";
 import { getFileList, getSandboxPath } from "../utils/sandboxManager.js";
 import { printTokenSummary } from "../utils/tokenTracker.js";
 
-export function presentToUserNode(state) {
-  console.log("\n" + "🎉".repeat(25));
-  console.log("\n  🚀 PROJECT COMPLETE!\n");
-  console.log("═".repeat(60));
+export async function presentToUserNode(state) {
+  agentLog.log("\n" + "🎉".repeat(25));
+  agentLog.log("\n  🚀 PROJECT COMPLETE!\n");
+  agentLog.log("═".repeat(60));
 
   // Project info
-  console.log(`  App: ${state.clarifiedSpec?.appName || "Unknown"}`);
-  console.log(`  Description: ${state.clarifiedSpec?.description || ""}`);
+  agentLog.log(`  App: ${state.clarifiedSpec?.appName || "Unknown"}`);
+  agentLog.log(`  Description: ${state.clarifiedSpec?.description || ""}`);
 
   // Task summary
   const statuses = state.taskStatuses || {};
-  const done = Object.values(statuses).filter(s => s === "done").length;
-  const total = Object.keys(statuses).length;
-  console.log(`\n  📋 Tasks completed: ${done}/${total}`);
+  const tasks = (state.taskQueue?.phases || []).flatMap(phase => phase.tasks || []);
+  const done = tasks.filter(task => statuses[task.taskId] === "done").length;
+  const skipped = tasks.filter(task => statuses[task.taskId] === "skipped").length;
+  const total = tasks.length;
+  agentLog.log(`\n  📋 Tasks completed: ${done}/${total}${skipped ? ` (${skipped} skipped)` : ""}`);
 
   // Files created
   if (state.sandboxId) {
     try {
-      const files = getFileList(state.sandboxId);
+      const files = await getFileList(state.sandboxId);
       const codeFiles = files.filter(f =>
         !f.includes("node_modules") && !f.includes(".git") && !f.includes("package-lock")
       );
-      console.log(`  📂 Files created: ${codeFiles.length}`);
-      codeFiles.forEach(f => console.log(`     ${f}`));
+      agentLog.log(`  📂 Files created: ${codeFiles.length}`);
+      codeFiles.forEach(f => agentLog.log(`     ${f}`));
 
       const sandboxPath = getSandboxPath(state.sandboxId);
-      console.log(`\n  📍 Project location: ${sandboxPath}`);
+      agentLog.log(`\n  📍 Project location: ${sandboxPath}`);
     } catch (e) { /* sandbox might be unavailable */ }
   }
 
@@ -35,23 +38,27 @@ export function presentToUserNode(state) {
   printTokenSummary(state.tokenUsage);
 
   // How to run
-  console.log("═".repeat(60));
-  console.log("  🏃 HOW TO RUN YOUR APP:\n");
+  agentLog.log("═".repeat(60));
+  agentLog.log("  🏃 HOW TO RUN YOUR APP:\n");
 
-  if (state.sandboxId) {
+  const deployment = state.deploymentConfig;
+  if (deployment?.provider === "e2b") {
+    for (const [name, url] of Object.entries(deployment.urls)) {
+      if (url) agentLog.log(`  ${name}: ${url} (temporary sandbox preview)`);
+    }
+  }
+  if (state.sandboxId && deployment?.composeCommand) {
     const sandboxPath = getSandboxPath(state.sandboxId);
-    console.log(`  cd ${sandboxPath}`);
-    console.log("  docker-compose up");
-    console.log("");
-    console.log("  Then open:");
-    console.log("  🌐 Frontend: http://localhost:15173");
-    console.log("  🔌 Backend:  http://localhost:15000");
-    console.log("");
-    console.log("  To stop: docker-compose down");
+    const compose = `${deployment.composeCommand} -f ${deployment.filename}`;
+    agentLog.log(`  cd "${sandboxPath}"`);
+    agentLog.log(`  ${compose} up -d`);
+    agentLog.log(`  Frontend: ${deployment.urls.frontend}`);
+    if (deployment.urls.backend) agentLog.log(`  Backend:  ${deployment.urls.backend}`);
+    agentLog.log(`  To stop: ${compose} down`);
   }
 
-  console.log("═".repeat(60));
-  console.log("  ✅ Ready for your review!\n");
+  agentLog.log("═".repeat(60));
+  agentLog.log("  ✅ Ready for your review!\n");
 
   return {
     currentPhase: "done",

@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 
 const NAMING_RULES = `
@@ -42,8 +43,13 @@ RULES:
 - apiPath must be kebab-case plural with /api/ prefix.
 - modelFile and routeFile must be camelCase (no extension).`;
 
+function usesDatabase(spec) {
+  return spec?.backendRequired !== false && spec?.databaseRecommendation !== null;
+}
+
 export async function architectStep1Node(state) {
-  console.log("\n🏗️  [Architect Step 1/5] Identifying entities & naming map...\n");
+  if (!usesDatabase(state.clarifiedSpec)) return { blueprint: { entities: [] } };
+  agentLog.log("\n🏗️  [Architect Step 1/5] Identifying entities & naming map...\n");
 
   const result = await callGemini({
     systemPrompt: STEP1_PROMPT,
@@ -54,8 +60,8 @@ export async function architectStep1Node(state) {
   });
 
   const entities = result.parsed.entities || result.parsed;
-  console.log(`   Found ${entities.length} entities:`);
-  entities.forEach(e => console.log(`   • ${e.name} → table: ${e.tableName}, api: ${e.apiPath}`));
+  agentLog.log(`   Found ${entities.length} entities:`);
+  entities.forEach(e => agentLog.log(`   • ${e.name} → table: ${e.tableName}, api: ${e.apiPath}`));
 
   return {
     blueprint: { entities },
@@ -102,7 +108,8 @@ RULES:
 - Add indexes on foreign keys.`;
 
 export async function architectStep2Node(state) {
-  console.log("\n🏗️  [Architect Step 2/5] Designing database schema...\n");
+  if (!usesDatabase(state.clarifiedSpec)) return { blueprint: { dbSchema: { tables: [] } } };
+  agentLog.log("\n🏗️  [Architect Step 2/5] Designing database schema...\n");
 
   // Pass the naming map so Step 2 uses correct table names
   const entityNames = (state.blueprint.entities || []).map(e => ({
@@ -123,8 +130,8 @@ export async function architectStep2Node(state) {
   });
 
   const schema = result.parsed;
-  console.log(`   DB: ${schema.databaseType} — ${schema.tables?.length || 0} tables`);
-  schema.tables?.forEach(t => console.log(`   • ${t.name} (${t.fields?.length || 0} fields)`));
+  agentLog.log(`   DB: ${schema.databaseType} — ${schema.tables?.length || 0} tables`);
+  schema.tables?.forEach(t => agentLog.log(`   • ${t.name} (${t.fields?.length || 0} fields)`));
 
   return {
     blueprint: { dbSchema: schema },
@@ -161,12 +168,13 @@ OUTPUT FORMAT (strict JSON):
 RULES:
 - REST conventions: GET=read, POST=create, PUT/PATCH=update, DELETE=delete.
 - Include auth endpoints if needed: POST /api/auth/register, POST /api/auth/login.
-- Every entity: GET all, GET by id, POST, PUT/PATCH, DELETE.
+- Every persisted entity: GET all, GET by id, POST, PUT/PATCH, DELETE. For stateless endpoints use an empty relatedTable.
 - Pagination on GET-all (page, limit query params).
 - relatedTable = the PRIMARY table this endpoint queries. ONE table only.`;
 
 export async function architectStep3Node(state) {
-  console.log("\n🏗️  [Architect Step 3/5] Designing API endpoints...\n");
+  if (state.clarifiedSpec?.backendRequired === false) return { blueprint: { apiEndpoints: [] } };
+  agentLog.log("\n🏗️  [Architect Step 3/5] Designing API endpoints...\n");
 
   const entityMap = (state.blueprint.entities || []).map(e => ({
     name: e.name, tableName: e.tableName, apiPath: e.apiPath
@@ -186,7 +194,7 @@ export async function architectStep3Node(state) {
   });
 
   const endpoints = result.parsed.apiEndpoints || result.parsed;
-  console.log(`   Designed ${Array.isArray(endpoints) ? endpoints.length : 0} API endpoints`);
+  agentLog.log(`   Designed ${Array.isArray(endpoints) ? endpoints.length : 0} API endpoints`);
 
   return {
     blueprint: { apiEndpoints: Array.isArray(endpoints) ? endpoints : [] },
@@ -218,12 +226,12 @@ OUTPUT FORMAT (strict JSON):
 RULES:
 - Include auth pages if needed: LoginPage, RegisterPage.
 - Include a layout/navbar component.
-- Every data page must reference which API it calls.
+- Reference only APIs listed in the input. If the list is empty, use browser state/storage as needed and empty apiCalls arrays.
 - Use the EXACT API paths from the endpoints provided.
 - Descriptive routes: /dashboard, /login, not /page1.`;
 
 export async function architectStep4Node(state) {
-  console.log("\n🏗️  [Architect Step 4/5] Designing frontend pages...\n");
+  agentLog.log("\n🏗️  [Architect Step 4/5] Designing frontend pages...\n");
 
   const validationIssues = state.blueprintValidation?.issues || [];
   const fixContext = validationIssues.length > 0
@@ -239,7 +247,7 @@ export async function architectStep4Node(state) {
   });
 
   const pages = result.parsed.frontendPages || result.parsed;
-  console.log(`   Designed ${Array.isArray(pages) ? pages.length : 0} pages`);
+  agentLog.log(`   Designed ${Array.isArray(pages) ? pages.length : 0} pages`);
 
   return {
     blueprint: { frontendPages: Array.isArray(pages) ? pages : [] },
@@ -271,14 +279,14 @@ OUTPUT FORMAT (strict JSON):
 }
 
 RULES:
-- Backend: src/models/, src/routes/, src/middleware/, src/config/, src/utils/
+- Backend: src/index.js entry point plus src/models/, src/routes/, src/middleware/, src/config/, src/utils/
 - Frontend: src/pages/, src/components/, src/hooks/, src/context/, src/utils/
 - EXACT version numbers.
-- Backend MUST include: express, cors, dotenv, bcryptjs, jsonwebtoken, pg (or mongoose), uuid.
+- Omit backend dependencies and files if backendRequired is false. For a backend include express, cors and dotenv; add DB and auth packages only as needed.
 - Frontend MUST include: react, react-dom, react-router-dom, axios, tailwindcss, vite.`;
 
 export async function architectStep5Node(state) {
-  console.log("\n🏗️  [Architect Step 5/5] Generating folder structure & dependencies...\n");
+  agentLog.log("\n🏗️  [Architect Step 5/5] Generating folder structure & dependencies...\n");
 
   const { dbSchema, apiEndpoints, frontendPages } = state.blueprint;
 
@@ -291,14 +299,16 @@ export async function architectStep5Node(state) {
   });
 
   const output = result.parsed;
-  console.log(`   Folder structure generated`);
-  console.log(`   Backend deps: ${Object.keys(output.dependencies?.backend?.dependencies || {}).length}`);
-  console.log(`   Frontend deps: ${Object.keys(output.dependencies?.frontend?.dependencies || {}).length}`);
+  const dependencies = { ...output.dependencies };
+  if (state.clarifiedSpec?.backendRequired === false) delete dependencies.backend;
+  agentLog.log(`   Folder structure generated`);
+  agentLog.log(`   Backend deps: ${Object.keys(output.dependencies?.backend?.dependencies || {}).length}`);
+  agentLog.log(`   Frontend deps: ${Object.keys(output.dependencies?.frontend?.dependencies || {}).length}`);
 
   return {
     blueprint: {
       folderStructure: output.folderStructure,
-      dependencies: output.dependencies,
+      dependencies,
     },
     tokenUsage: makeTokenDelta("architectStep5", result.tokens),
   };

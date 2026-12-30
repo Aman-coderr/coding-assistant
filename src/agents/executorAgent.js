@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * executorAgent.js — Code Executor (Multi-Container)
  * 
@@ -19,27 +20,27 @@
 
 import { executeCommand, readFile, getSandboxInfo } from "../utils/sandboxManager.js";
 
-export function executorAgentNode(state) {
-  console.log("\n⚡ [Executor] Testing code...\n");
+export async function executorAgentNode(state) {
+  agentLog.log("\n⚡ [Executor] Testing code...\n");
 
   const { currentTask, coderOutput, sandboxId } = state;
 
-  if (!currentTask || !sandboxId) {
-    return { executionResult: { result: "pass", output: "Nothing to test", errors: "" } };
+  if (!currentTask || !getSandboxInfo(sandboxId)?.executionAvailable) {
+    return buildResult(false, [], ["Execution requires an active task and a running sandbox"]);
   }
 
-  const info = getSandboxInfo(sandboxId);
-  const isDocker = info?.dockerEnabled || false;
-  console.log(`   🐳 Docker: ${isDocker ? "ENABLED" : "DISABLED"}`);
-
-  const errors = [];
+  const errors = [...(coderOutput?.writeErrors || [])];
   const outputs = [];
   const files = coderOutput?.files || [];
+  for (const expected of currentTask.filesToCreate || []) {
+    if (!files.some(file => file.path === expected)) errors.push(`Task did not write ${expected}`);
+  }
+  if (errors.length) return buildResult(false, outputs, errors);
 
   // ─── Level 1: File existence ──────────────────────────────
 
   for (const file of files) {
-    const content = readFile(sandboxId, file.path);
+    const content = await readFile(sandboxId, file.path);
     if (!content) {
       errors.push(`File not found: ${file.path}`);
     } else {
@@ -56,7 +57,7 @@ export function executorAgentNode(state) {
     if (!filePath.endsWith(".js") && !filePath.endsWith(".jsx")) continue;
 
     if (filePath.endsWith(".jsx")) {
-      const content = readFile(sandboxId, filePath);
+      const content = await readFile(sandboxId, filePath);
       if (content && (content.includes("import") || content.includes("export"))) {
         outputs.push(`✓ ${filePath} has valid module structure`);
       }
@@ -64,12 +65,10 @@ export function executorAgentNode(state) {
     }
 
     // .js syntax check
-    const container = filePath.includes("frontend") ? "frontend" : "backend";
-    const checkCmd = isDocker
-      ? `cd /app/${container} && node --check /app/${filePath}`
-      : `node --check ${filePath}`;
+    const filename = ("/app/" + filePath).replaceAll("'", "'\\''");
+    const checkCmd = `node --check '${filename}'`;
 
-    const result = executeCommand(sandboxId, checkCmd, 10000);
+    const result = await executeCommand(sandboxId, checkCmd, 10000);
     if (result.exitCode === 0) {
       outputs.push(`✓ ${filePath} syntax valid`);
     } else if (result.stderr?.includes("SyntaxError")) {
@@ -81,70 +80,69 @@ export function executorAgentNode(state) {
 
   if (errors.length > 0) return buildResult(false, outputs, errors);
 
-  // ─── Level 3: npm install + Runtime check (Docker only) ───
+  // ─── Level 3: npm install + Runtime check ───
 
-  if (isDocker) {
-    const hasBackendFiles = files.some(f => f.path?.includes("backend"));
-    const hasFrontendFiles = files.some(f => f.path?.includes("frontend"));
+  const hasBackendFiles = files.some(f => f.path?.includes("backend"));
+  const hasFrontendFiles = files.some(f => f.path?.includes("frontend"));
 
-    // Install dependencies
-    if (hasBackendFiles) {
-      console.log("   📦 Installing backend dependencies...");
-      const installResult = executeCommand(sandboxId, "cd /app/backend && npm install 2>&1", 60000);
-      outputs.push(installResult.exitCode === 0
-        ? "✓ Backend npm install successful"
-        : `⚠ Backend npm install: ${installResult.stderr.slice(0, 150)}`);
+  // Install dependencies
+  if (hasBackendFiles) {
+    agentLog.log("   📦 Installing backend dependencies...");
+    const installResult = await executeCommand(sandboxId, "cd /app/backend && npm install --no-audit --no-fund 2>&1", 60000);
+    if (installResult.exitCode) errors.push(`Backend npm install: ${(installResult.stderr || installResult.stdout).slice(-500)}`);
+    else outputs.push("✓ Backend npm install successful");
+  }
+
+  if (hasFrontendFiles) {
+    agentLog.log("   📦 Installing frontend dependencies...");
+    const installResult = await executeCommand(sandboxId, "cd /app/frontend && npm install --no-audit --no-fund 2>&1", 60000);
+    if (installResult.exitCode) errors.push(`Frontend npm install: ${(installResult.stderr || installResult.stdout).slice(-500)}`);
+    else outputs.push("✓ Frontend npm install successful");
+  }
+
+  if (errors.length) return buildResult(false, outputs, errors);
+
+  // Runtime import test — ONLY for safe files
+  const skipPatterns = [
+    "server.js", "index.js", "app.js", "main.js", "start.js",  // Server entry points
+  ];
+  const skipDirs = [
+    "/config/",   // DB connection, env loading
+    "/models/",   // Import DB config on load
+    "/middleware/", // Often imports models
+  ];
+
+  for (const file of files) {
+    const filePath = file.path;
+    if (!filePath.endsWith(".js")) continue;
+    if (filePath.includes("frontend")) continue; // Need Vite
+
+    const fileName = filePath.split("/").pop();
+    if (skipPatterns.includes(fileName)) {
+      outputs.push(`⏭ ${filePath} skipped (server entry point)`);
+      continue;
+    }
+    if (skipDirs.some(dir => filePath.includes(dir))) {
+      outputs.push(`⏭ ${filePath} skipped (needs running services)`);
+      continue;
     }
 
-    if (hasFrontendFiles) {
-      console.log("   📦 Installing frontend dependencies...");
-      const installResult = executeCommand(sandboxId, "cd /app/frontend && npm install 2>&1", 60000);
-      outputs.push(installResult.exitCode === 0
-        ? "✓ Frontend npm install successful"
-        : `⚠ Frontend npm install: ${installResult.stderr.slice(0, 150)}`);
-    }
+    // Safe to import — utility files, validators, helpers
+    const filename = ("/app/" + filePath).replaceAll("'", "'\\''");
+    const testCmd = `cd /app/backend && node -e "import(require('node:url').pathToFileURL(process.argv[1]).href).then(() => agentLog.log('OK')).catch(e => { agentLog.error(e.message); process.exit(1); })" -- '${filename}'`;
+    const result = await executeCommand(sandboxId, testCmd, 10000);
 
-    // Runtime import test — ONLY for safe files
-    const skipPatterns = [
-      "server.js", "index.js", "app.js", "main.js", "start.js",  // Server entry points
-    ];
-    const skipDirs = [
-      "/config/",   // DB connection, env loading
-      "/models/",   // Import DB config on load
-      "/middleware/", // Often imports models
-    ];
-
-    for (const file of files) {
-      const filePath = file.path;
-      if (!filePath.endsWith(".js")) continue;
-      if (filePath.includes("frontend")) continue; // Need Vite
-
-      const fileName = filePath.split("/").pop();
-      if (skipPatterns.includes(fileName)) {
-        outputs.push(`⏭ ${filePath} skipped (server entry point)`);
-        continue;
-      }
-      if (skipDirs.some(dir => filePath.includes(dir))) {
-        outputs.push(`⏭ ${filePath} skipped (needs running services)`);
-        continue;
-      }
-
-      // Safe to import — utility files, validators, helpers
-      const testCmd = `cd /app/backend && node -e "import('/app/${filePath}').then(() => console.log('OK')).catch(e => { console.error(e.message); process.exit(1); })"`;
-      const result = executeCommand(sandboxId, testCmd, 10000);
-
-      if (result.exitCode === 0) {
-        outputs.push(`✓ ${filePath} imports successfully`);
+    if (result.exitCode === 0) {
+      outputs.push(`✓ ${filePath} imports successfully`);
+    } else {
+      const err = result.stderr || result.stdout;
+      if (err.includes("ECONNREFUSED") || err.includes("ENOTFOUND") ||
+        err.includes("ETIMEDOUT") || err.includes("ERR_MODULE_NOT_FOUND") ||
+        err.includes("Cannot find module") || err.includes("DATABASE_URL") ||
+        err.includes("secret") || err.includes("Cannot find package")) {
+        outputs.push(`⚠ ${filePath} needs running services: ${err.slice(0, 100)}`);
       } else {
-        const err = result.stderr || result.stdout;
-        if (err.includes("ECONNREFUSED") || err.includes("ENOTFOUND") ||
-          err.includes("ETIMEDOUT") || err.includes("ERR_MODULE_NOT_FOUND") ||
-          err.includes("Cannot find module") || err.includes("DATABASE_URL") ||
-          err.includes("secret") || err.includes("Cannot find package")) {
-          outputs.push(`⚠ ${filePath} needs running services: ${err.slice(0, 100)}`);
-        } else {
-          errors.push(`Runtime error in ${filePath}: ${err.slice(0, 300)}`);
-        }
+        errors.push(`Runtime error in ${filePath}: ${err.slice(0, 300)}`);
       }
     }
   }
@@ -153,11 +151,11 @@ export function executorAgentNode(state) {
 }
 
 function buildResult(passed, outputs, errors) {
-  console.log(`\n   ${passed ? "✅" : "❌"} Execution ${passed ? "PASSED" : "FAILED"}`);
-  outputs.forEach(o => console.log(`   ${o}`));
+  agentLog.log(`\n   ${passed ? "✅" : "❌"} Execution ${passed ? "PASSED" : "FAILED"}`);
+  outputs.forEach(o => agentLog.log(`   ${o}`));
   if (errors.length) {
-    console.log("   Errors:");
-    errors.forEach(e => console.log(`   ❌ ${e}`));
+    agentLog.log("   Errors:");
+    errors.forEach(e => agentLog.log(`   ❌ ${e}`));
   }
   return {
     executionResult: {

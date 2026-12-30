@@ -121,7 +121,8 @@ export function buildGraph(options = {}) {
   graph.addEdge("architectStep5", "blueprintValidator");
 
   graph.addConditionalEdges("blueprintValidator", blueprintValidatorRouter, {
-    __end__: "plannerAgent",
+    plannerAgent: "plannerAgent",
+    __end__: END,
     architectStep2: "architectStep2",
     architectStep3: "architectStep3",
     architectStep4: "architectStep4",
@@ -133,8 +134,8 @@ export function buildGraph(options = {}) {
   graph.addEdge("setupSandbox", "sandboxHealthCheck");
 
   graph.addConditionalEdges("sandboxHealthCheck", sandboxHealthRouter, {
-    __end__: "selectNextTask",      // ← Phase 4 change! Was END
-    setupSandbox: "setupSandbox",
+    selectNextTask: "selectNextTask",
+    __end__: END,
   });
 
   // ─── EDGES: Phase 4 — Dev Loop ────────────────────────────
@@ -143,12 +144,13 @@ export function buildGraph(options = {}) {
   graph.addConditionalEdges("selectNextTask", selectNextTaskRouter, {
     contextBuilder: "contextBuilder",
     phaseVerification: "phaseVerification",
-    presentToUser: "deploymentVerifier",  // All done → verify deployment first
+    presentToUser: "deploymentVerifier",
+    __end__: END,
   });
 
   // Build context → code → index → review
   graph.addEdge("contextBuilder", "coderAgent");
-  graph.addEdge("coderAgent", "updateRegistry");
+  graph.addConditionalEdges("coderAgent", state => state.error ? END : "updateRegistry", [END, "updateRegistry"]);
   graph.addEdge("updateRegistry", "reviewerAgent");
 
   // Review → approved/rejected/simplify
@@ -165,7 +167,7 @@ export function buildGraph(options = {}) {
   });
 
   // Snapshot → back to task selection
-  graph.addEdge("snapshotManager", "selectNextTask");
+  graph.addConditionalEdges("snapshotManager", state => state.error ? END : "selectNextTask", [END, "selectNextTask"]);
 
   // Debug → fix/escalate
   graph.addConditionalEdges("debuggerAgent", debuggerRouter, {
@@ -186,6 +188,7 @@ export function buildGraph(options = {}) {
   // Phase verification → pattern extraction → compaction → next task
   graph.addConditionalEdges("phaseVerification", phaseVerificationRouter, {
     patternExtractor: "patternExtractor",
+    __end__: END,
   });
 
   graph.addEdge("patternExtractor", "stateCompactor");
@@ -194,10 +197,10 @@ export function buildGraph(options = {}) {
   // Present to user → END
   graph.addEdge("presentToUser", END);
 
-  // Deployment verification → pass: present, fail: debug
+  // Deployment verification → present on success or stop with an error
   graph.addConditionalEdges("deploymentVerifier", deploymentVerifierRouter, {
     presentToUser: "presentToUser",
-    debuggerAgent: "debuggerAgent",
+    __end__: END,
   });
 
   // ─── COMPILE ──────────────────────────────────────────────
@@ -211,29 +214,13 @@ export function buildGraph(options = {}) {
 
 export async function createCheckpointer() {
   const redisUrl = process.env.REDIS_URL;
-
-  if (redisUrl) {
-    // Auto-start Redis container if not running
-    const { ensureRedis } = await import("../utils/redisDocker.js");
-    const redisReady = ensureRedis(redisUrl);
-
-    if (redisReady) {
-      try {
-        const { RedisSaver } = await import("@langchain/langgraph-checkpoint-redis");
-        const saver = await RedisSaver.fromUrl(redisUrl);
-        console.log("✅ Redis checkpointer connected");
-        return saver;
-      } catch (error) {
-        console.warn(`⚠️ Redis connection failed: ${error.message}`);
-        console.warn("   Falling back to in-memory checkpointer");
-      }
-    } else {
-      console.warn("⚠️ Redis not available. Using in-memory checkpointer.");
-    }
-  } else {
-    console.log("ℹ️  No REDIS_URL in .env. Using in-memory checkpointer.");
-    console.log("   Add REDIS_URL=redis://localhost:6379 to .env for persistence.");
+  if (!redisUrl) {
+    console.log("No REDIS_URL configured. Using an in-memory checkpointer.");
+    return new MemorySaver();
   }
 
-  return new MemorySaver();
+  const { connectCheckpointer } = await import("../utils/redisCheckpointer.js");
+  const saver = await connectCheckpointer(redisUrl);
+  console.log("✅ Redis checkpointer connected");
+  return saver;
 }

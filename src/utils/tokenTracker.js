@@ -1,3 +1,4 @@
+import { agentLog } from "./agentLog.js";
 /**
  * tokenTracker.js — Token Usage Display
  */
@@ -7,7 +8,7 @@
  */
 export function printTokenSummary(tokenUsage) {
   if (!tokenUsage || tokenUsage.calls.length === 0) {
-    console.log("\n📊 No LLM calls made yet.\n");
+    agentLog.log("\n📊 No LLM calls made yet.\n");
     return;
   }
 
@@ -21,19 +22,19 @@ export function printTokenSummary(tokenUsage) {
     byAgent[call.agent].output += call.outputTokens;
   }
 
-  console.log("\n╔══════════════════════════════════════════════════════════╗");
-  console.log("║               📊 TOKEN USAGE SUMMARY                    ║");
-  console.log("╠══════════════════════════════════════════════════════════╣");
+  agentLog.log("\n╔══════════════════════════════════════════════════════════╗");
+  agentLog.log("║               📊 TOKEN USAGE SUMMARY                    ║");
+  agentLog.log("╠══════════════════════════════════════════════════════════╣");
 
   for (const [agent, data] of Object.entries(byAgent)) {
     const cost = (data.input / 1_000_000) * 0.15 + (data.output / 1_000_000) * 0.60;
-    console.log(`║  ${agent.padEnd(22)} ${String(data.calls).padStart(2)} call(s)  ~$${cost.toFixed(4).padStart(7)} ║`);
+    agentLog.log(`║  ${agent.padEnd(22)} ${String(data.calls).padStart(2)} call(s)  ~$${cost.toFixed(4).padStart(7)} ║`);
   }
 
   const totalTokens = tokenUsage.totalInput + tokenUsage.totalOutput;
   const totalCost = tokenUsage.estimatedCost;
 
-  console.log("╠══════════════════════════════════════════════════════════╣");
-  console.log(`║  TOTAL: ${String(tokenUsage.calls.length).padStart(2)} calls | ${String(totalTokens).padStart(6)} tokens | ~$${totalCost.toFixed(4).padStart(7)}  ║`);
-  console.log("╚══════════════════════════════════════════════════════════╝\n");
+  agentLog.log("╠══════════════════════════════════════════════════════════╣");
+  agentLog.log(`║  TOTAL: ${String(tokenUsage.calls.length).padStart(2)} calls | ${String(totalTokens).padStart(6)} tokens | ~$${totalCost.toFixed(4).padStart(7)}  ║`);
+  agentLog.log("╚══════════════════════════════════════════════════════════╝\n");
 }

@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * simplifyTask.js — Task Simplifier ⭐ V2 NEW
  * 
@@ -28,7 +29,7 @@ OUTPUT FORMAT (strict JSON):
 }`;
 
 export async function simplifyTaskNode(state) {
-  console.log("\n✂️  [Simplify Task] Breaking complex task into simpler pieces...\n");
+  agentLog.log("\n✂️  [Simplify Task] Breaking complex task into simpler pieces...\n");
 
   const { currentTask, reviewResult } = state;
 
@@ -45,9 +46,9 @@ export async function simplifyTaskNode(state) {
   const output = result.parsed;
   const subTasks = output.subTasks || [];
 
-  console.log(`   ✂️ Split into ${subTasks.length} sub-tasks:`);
-  subTasks.forEach(t => console.log(`   • ${t.taskId}: ${t.title}`));
-  if (output.reason) console.log(`   💡 Reason: ${output.reason}`);
+  agentLog.log(`   ✂️ Split into ${subTasks.length} sub-tasks:`);
+  subTasks.forEach(t => agentLog.log(`   • ${t.taskId}: ${t.title}`));
+  if (output.reason) agentLog.log(`   💡 Reason: ${output.reason}`);
 
   // Mark original task as "simplified" and inject sub-tasks
   // The sub-tasks will be picked up by selectNextTask

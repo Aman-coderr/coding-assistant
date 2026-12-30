@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * updateRegistry.js — File Registry Updater
  * 
@@ -63,12 +64,12 @@ RULES:
 - If a function returns a Promise or uses await, it is async — the caller MUST use await`;
 
 export async function updateRegistryNode(state) {
-  console.log("\n📋 [Update Registry] Indexing new files...\n");
+  agentLog.log("\n📋 [Update Registry] Indexing new files...\n");
 
   const { coderOutput, sandboxId } = state;
 
   if (!coderOutput?.files?.length) {
-    console.log("   ⚠️ No files to index");
+    agentLog.log("   ⚠️ No files to index");
     return {};
   }
 
@@ -76,19 +77,19 @@ export async function updateRegistryNode(state) {
   const fileContents = [];
   for (const file of coderOutput.files) {
     try {
-      const content = readFile(sandboxId, file.path);
+      const content = await readFile(sandboxId, file.path);
       if (content) {
         // Send first 80 lines max — enough for interface extraction
         const truncated = content.split("\n").slice(0, 80).join("\n");
         fileContents.push({ path: file.path, content: truncated });
       }
     } catch (e) {
-      console.warn(`   ⚠️ Could not read ${file.path}: ${e.message}`);
+      agentLog.warn(`   ⚠️ Could not read ${file.path}: ${e.message}`);
     }
   }
 
   if (fileContents.length === 0) {
-    console.log("   ⚠️ No file contents to analyze");
+    agentLog.log("   ⚠️ No file contents to analyze");
     return {};
   }
 
@@ -106,9 +107,9 @@ export async function updateRegistryNode(state) {
 
   const registryEntries = result.parsed.files || [];
 
-  console.log(`   📋 Indexed ${registryEntries.length} files:`);
+  agentLog.log(`   📋 Indexed ${registryEntries.length} files:`);
   registryEntries.forEach(f => {
-    console.log(`   • ${f.path} → ${f.importStatement || "no import info"}`);
+    agentLog.log(`   • ${f.path} → ${f.importStatement || "no import info"}`);
   });
 
   return {

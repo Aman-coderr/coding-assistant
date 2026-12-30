@@ -1,3 +1,4 @@
+import { agentContext, agentLog } from "../utils/agentLog.js";
 /**
  * snapshotManager.js — Git Snapshot After Successful Task
  * 
@@ -9,26 +10,29 @@
 
 import { snapshot } from "../utils/sandboxManager.js";
 
-export function snapshotManagerNode(state) {
-  console.log("\n📸 [Snapshot] Saving checkpoint...\n");
+export async function snapshotManagerNode(state) {
+  agentLog.log("\n📸 [Snapshot] Saving checkpoint...\n");
 
   const { currentTask, sandboxId } = state;
 
   if (!sandboxId || !currentTask) {
-    console.log("   ⚠️ No sandbox or task");
-    return { taskStatuses: { [currentTask?.taskId]: "done" } };
+    return { error: "Saving a snapshot requires a sandbox and an active task" };
   }
 
   const message = `Task ${currentTask.taskId}: ${currentTask.title}`;
-  const result = snapshot(sandboxId, message);
+  const result = await snapshot(sandboxId, message);
 
   if (result.success) {
-    console.log(`   ✅ Snapshot: ${result.tag} — "${message}"`);
+    agentLog.log(`   ✅ Snapshot: ${result.tag} — "${message}"`);
   } else {
-    console.log(`   ⚠️ Snapshot failed: ${result.error} (task still marked done)`);
+    return { error: `Could not save the snapshot for ${currentTask.taskId}: ${result.error}` };
   }
 
+  const workspaceBackup = await agentContext()?.resources?.backup?.(sandboxId, result.tag);
+
   return {
+    workspaceBackup: workspaceBackup || state.workspaceBackup,
+    lastSnapshotTag: result.tag,
     taskStatuses: { [currentTask.taskId]: "done" },
     // Reset review and debug state for next task
     reviewResult: { verdict: "", issues: [], reviewCycle: 0 },

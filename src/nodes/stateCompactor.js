@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * stateCompactor.js — State Compressor ⭐ V2 NEW
  * 
@@ -14,12 +15,12 @@
  */
 
 export function stateCompactorNode(state) {
-  console.log("\n🗜️  [State Compactor] Trimming old state...\n");
+  agentLog.log("\n🗜️  [State Compactor] Trimming old state...\n");
 
   // Calculate rough state size
   const stateStr = JSON.stringify(state);
   const estimatedTokens = Math.ceil(stateStr.length / 4);
-  console.log(`   📊 State size before: ~${estimatedTokens} tokens`);
+  agentLog.log(`   📊 State size before: ~${estimatedTokens} tokens`);
 
   // Compact task queue: completed tasks only keep id + status
   const compactedQueue = { ...state.taskQueue };
@@ -49,7 +50,7 @@ export function stateCompactorNode(state) {
   const saved = beforeStr.length - afterStr.length;
 
   const afterTokens = Math.ceil((stateStr.length - saved) / 4);
-  console.log(`   📊 State size after: ~${afterTokens} tokens (saved ~${Math.ceil(saved / 4)} tokens)`);
+  agentLog.log(`   📊 State size after: ~${afterTokens} tokens (saved ~${Math.ceil(saved / 4)} tokens)`);
 
   return {
     taskQueue: compactedQueue,

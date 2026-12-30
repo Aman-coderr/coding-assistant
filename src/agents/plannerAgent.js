@@ -1,13 +1,14 @@
+import { agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 
-const PLANNER_PROMPT = `You are the Planner Agent in an AI software development team.
+const plannerPrompt = deploymentRule => `You are the Planner Agent in an AI software development team.
 
 ROLE: Senior tech lead who creates the build plan.
 
 GOAL: Break the architecture blueprint into an ordered sequence of coding tasks, 
 grouped into phases, with dependency tracking and parallelization flags.
 
-MANDATORY PHASE ORDER:
+PHASE ORDER FOR APPLICABLE WORK (omit empty phases and number sequentially):
 1. "setup" — Project scaffolding, DB connection, models/schemas
 2. "middleware" — Auth middleware, error handler, validators, utilities
 3. "backend" — API routes (one task per resource/entity)
@@ -26,7 +27,7 @@ OUTPUT FORMAT (strict JSON):
           "taskId": "setup-1",
           "title": "Short task title",
           "description": "What exactly to build in this task",
-          "filesToCreate": ["/backend/src/models/User.js", "/backend/src/config/db.js"],
+          "filesToCreate": ["backend/src/models/User.js", "backend/src/config/db.js"],
           "filesNeeded": [],
           "acceptanceCriteria": ["DB connects successfully", "User model has all fields"],
           "canParallelize": false,
@@ -42,6 +43,7 @@ OUTPUT FORMAT (strict JSON):
 
 RULES:
 - Each task creates 1-3 files max. Small, focused tasks.
+- All file paths are relative to the project root, without a leading slash.
 - "filesNeeded" lists files this task READS (must already exist from prior tasks).
 - "filesToCreate" lists files this task WRITES.
 - Tasks within the SAME phase can have canParallelize: true ONLY if their filesNeeded don't overlap.
@@ -49,12 +51,13 @@ RULES:
 - Phase 3 tasks (API routes) are often parallelizable (each route is independent).
 - Phase 4 tasks (frontend pages) are often parallelizable.
 - Give each task a unique taskId: "phaseName-number" (e.g., "setup-1", "backend-3").
-- Include a verification command per phase to test if the phase works.
+- Include a non-interactive verification command per phase that runs from the project root and exits successfully on pass. Do not start long-running servers.
 - estimatedTokens = rough guess of how many output tokens the Coder will need.
-- Keep task count reasonable: 10-20 tasks for a typical CRUD app.`;
+${deploymentRule}
+- Require only the services in the blueprint; browser-only projects need no server or database tasks.`;
 
 export async function plannerAgentNode(state) {
-  console.log("\n📋 [Planner Agent] Creating build plan...\n");
+  agentLog.log("\n📋 [Planner Agent] Creating build plan...\n");
 
   const { blueprint, clarifiedSpec } = state;
 
@@ -83,7 +86,9 @@ export async function plannerAgentNode(state) {
   };
 
   const result = await callGemini({
-    systemPrompt: PLANNER_PROMPT,
+    systemPrompt: plannerPrompt(process.env.SANDBOX_PROVIDER === "e2b"
+      ? "- For E2B, plan only services required by the blueprint. Use backend/src/index.js as the npm start entry point, with the backend listening on 0.0.0.0:5000 and npm run dev for the frontend on port 5173. Verify with Node/npm commands inside /app; do not require Docker."
+      : "- In the integration phase, include a task to create compose.yaml and backend/frontend Dockerfiles. Include only the services in the blueprint, named backend, frontend, and db where applicable. Publish application HTTP ports. In full-stack builds pass DATABASE_URL and VITE_API_URL through Compose, with VITE_API_URL as a frontend build argument."),
     userPrompt: `App: ${clarifiedSpec.appName}\n\nBlueprint Summary:\n${JSON.stringify(blueprintSummary, null, 2)}\n\nSpec:\n${JSON.stringify(clarifiedSpec, null, 2)}`,
     agentName: "plannerAgent",
     currentCost: state.tokenUsage?.estimatedCost || 0,
@@ -91,19 +96,24 @@ export async function plannerAgentNode(state) {
   });
 
   const plan = result.parsed;
+  const problem = validatePlan(plan, blueprint);
+  if (problem) return {
+    error: `Invalid build plan: ${problem}`,
+    tokenUsage: makeTokenDelta("plannerAgent", result.tokens),
+  };
 
   // Display summary
-  console.log(`   📦 Total phases: ${plan.phases?.length || 0}`);
-  console.log(`   📝 Total tasks: ${plan.totalTasks || "?"}`);
-  console.log(`   💰 Estimated tokens: ${plan.estimatedTotalTokens || "?"}`);
-  console.log("");
+  agentLog.log(`   📦 Total phases: ${plan.phases?.length || 0}`);
+  agentLog.log(`   📝 Total tasks: ${plan.totalTasks || "?"}`);
+  agentLog.log(`   💰 Estimated tokens: ${plan.estimatedTotalTokens || "?"}`);
+  agentLog.log("");
 
   if (plan.phases) {
     for (const phase of plan.phases) {
       const parallelCount = phase.tasks?.filter(t => t.canParallelize).length || 0;
-      console.log(`   Phase ${phase.phaseNumber}: ${phase.phaseName} — ${phase.tasks?.length || 0} tasks (${parallelCount} parallelizable)`);
+      agentLog.log(`   Phase ${phase.phaseNumber}: ${phase.phaseName} — ${phase.tasks?.length || 0} tasks (${parallelCount} parallelizable)`);
       phase.tasks?.forEach(t => {
-        console.log(`     ${t.canParallelize ? "∥" : "→"} ${t.taskId}: ${t.title} (${t.filesToCreate?.length || 0} files)`);
+        agentLog.log(`     ${t.canParallelize ? "∥" : "→"} ${t.taskId}: ${t.title} (${t.filesToCreate?.length || 0} files)`);
       });
     }
   }
@@ -115,4 +125,32 @@ export async function plannerAgentNode(state) {
     tokenUsage: makeTokenDelta("plannerAgent", result.tokens),
     currentPhase: "sandbox",
   };
+}
+
+export function validatePlan(plan, blueprint) {
+  if (!Array.isArray(plan?.phases) || !plan.phases.length) return "no phases";
+  const taskIds = new Set();
+  const tasks = plan.phases.flatMap(phase => Array.isArray(phase.tasks) ? phase.tasks : []);
+  const outputs = new Set(tasks.flatMap(task => task.filesToCreate || []));
+  const ready = new Set([".gitignore"]);
+  for (const service of ["backend", "frontend"]) {
+    if (blueprint.dependencies?.[service]) ready.add(`${service}/package.json`);
+  }
+  for (const [index, phase] of plan.phases.entries()) {
+    if (phase.phaseNumber !== index + 1 || !Array.isArray(phase.tasks) || !phase.tasks.length) {
+      return "phases must be numbered in order and contain tasks";
+    }
+    for (const task of phase.tasks) {
+      if (!task.taskId || taskIds.has(task.taskId)) return `missing or duplicate task ID: ${task.taskId}`;
+      if (!Array.isArray(task.filesToCreate) || !task.filesToCreate.length) return `${task.taskId} has no output files`;
+      const missing = (task.filesNeeded || []).find(file => outputs.has(file) && !ready.has(file));
+      if (missing) return `${task.taskId} needs ${missing} before it is created`;
+      if (!blueprint.dependencies?.backend && task.filesToCreate.some(file => file.startsWith("backend/"))) {
+        return `${task.taskId} adds backend files to a project without a backend`;
+      }
+      taskIds.add(task.taskId);
+      for (const file of task.filesToCreate) ready.add(file);
+    }
+  }
+  return null;
 }

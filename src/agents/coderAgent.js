@@ -1,3 +1,5 @@
+import { integerSetting } from "../utils/resourcePolicy.js";
+import { agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 import { writeFile } from "../utils/sandboxManager.js";
 
@@ -114,12 +116,16 @@ OUTPUT FORMAT (strict JSON):
 16. If dependency interfaces say a function is "async", ALWAYS use await when calling it`;
 
 export async function coderAgentNode(state) {
-  console.log("\n💻 [Coder Agent] Writing code...\n");
+  const taskId = state.currentTask?.taskId;
+  const attempts = state.taskAttempts?.taskId === taskId ? state.taskAttempts?.count || 0 : 0;
+  const retries = integerSetting("MAX_TASK_RETRIES", 2, { min: 0, max: 20 });
+  if (taskId && attempts > retries) return { error: `Task retry limit reached for ${taskId}` };
+  agentLog.log("\n💻 [Coder Agent] Writing code...\n");
 
   const { currentTask, contextPackage, sandboxId } = state;
 
   if (!currentTask || !contextPackage) {
-    console.log("   ⚠️ No task or context");
+    agentLog.log("   ⚠️ No task or context");
     return { coderOutput: null };
   }
 
@@ -198,28 +204,34 @@ export async function coderAgentNode(state) {
   });
 
   const output = result.parsed;
-  const files = output.files || [];
+  const files = Array.isArray(output.files) ? output.files : [];
+  const writeErrors = [];
+  const written = [];
 
   // Write files to sandbox
   let filesWritten = 0;
   for (const file of files) {
     if (file.path && file.content) {
       try {
-        writeFile(sandboxId, file.path, file.content);
+        await writeFile(sandboxId, file.path, file.content);
         filesWritten++;
-        console.log(`   ✅ Written: ${file.path} (${file.content.split("\n").length} lines)`);
+        written.push(file);
+        agentLog.log(`   ✅ Written: ${file.path} (${file.content.split("\n").length} lines)`);
       } catch (err) {
-        console.error(`   ❌ Failed to write ${file.path}: ${err.message}`);
+        writeErrors.push(`${file.path}: ${err.message}`);
+        agentLog.error(`   ❌ Failed to write ${file.path}: ${err.message}`);
       }
     }
   }
 
-  console.log(`\n   📝 ${filesWritten} files written to sandbox`);
-  if (output.notes) console.log(`   💡 ${output.notes}`);
+  agentLog.log(`\n   📝 ${filesWritten} files written to sandbox`);
+  if (output.notes) agentLog.log(`   💡 ${output.notes}`);
 
   return {
+    taskAttempts: { taskId, count: attempts + 1 },
     coderOutput: {
-      files: files.map(f => ({ path: f.path, lines: f.content?.split("\n").length || 0 })),
+      writeErrors,
+      files: written.map(f => ({ path: f.path, lines: f.content?.split("\n").length || 0 })),
       notes: output.notes,
     },
     tokenUsage: makeTokenDelta("coderAgent", result.tokens),

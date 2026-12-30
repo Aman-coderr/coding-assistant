@@ -1,3 +1,4 @@
+import { agentLog } from "../utils/agentLog.js";
 /**
  * selectNextTask.js — Task Selector
  * 
@@ -19,14 +20,14 @@
  */
 
 export function selectNextTaskNode(state) {
-  console.log("\n🎯 [Select Next Task] Scanning task queue...\n");
+  agentLog.log("\n🎯 [Select Next Task] Scanning task queue...\n");
 
   const { taskQueue, taskStatuses } = state;
   const phases = taskQueue?.phases || [];
 
   if (phases.length === 0) {
-    console.log("   ⚠️ No phases in task queue");
-    return { currentTask: null, currentPhase: "done" };
+    agentLog.log("   ⚠️ No phases in task queue");
+    return { currentTask: null, currentPhase: "failed", error: "The build plan has no phases" };
   }
 
   // Walk through phases in order
@@ -37,10 +38,10 @@ export function selectNextTaskNode(state) {
     for (const task of tasks) {
       const status = taskStatuses[task.taskId];
       if (!status || status === "pending") {
-        console.log(`   📌 Next task: ${task.taskId} — ${task.title}`);
-        console.log(`   Phase ${phase.phaseNumber}: ${phase.phaseName}`);
+        agentLog.log(`   📌 Next task: ${task.taskId} — ${task.title}`);
+        agentLog.log(`   Phase ${phase.phaseNumber}: ${phase.phaseName}`);
         if (task.filesToCreate?.length) {
-          task.filesToCreate.forEach(f => console.log(`   📄 ${f}`));
+          task.filesToCreate.forEach(f => agentLog.log(`   📄 ${f}`));
         }
 
         return {
@@ -53,11 +54,20 @@ export function selectNextTaskNode(state) {
     }
 
     // All tasks in this phase done — check if phase verification needed
-    const allDone = tasks.every(t => taskStatuses[t.taskId] === "done");
-    const phaseVerified = taskStatuses[`phase-${phase.phaseNumber}-verified`];
+    const allDone = tasks.every(t => ["done", "skipped"].includes(taskStatuses[t.taskId]));
+    const phaseVerified = taskStatuses[`phase-${phase.phaseNumber}-verified`] === "done";
 
-    if (allDone && !phaseVerified) {
-      console.log(`   ✅ Phase ${phase.phaseNumber} (${phase.phaseName}) — all tasks done, needs verification`);
+    if (!allDone) {
+      const incomplete = tasks.filter(task => !["done", "skipped"].includes(taskStatuses[task.taskId]));
+      return {
+        currentTask: null,
+        currentPhase: "failed",
+        error: `Phase ${phase.phaseNumber} has unfinished tasks: ${incomplete.map(task => task.taskId).join(", ")}`,
+      };
+    }
+
+    if (!phaseVerified) {
+      agentLog.log(`   ✅ Phase ${phase.phaseNumber} (${phase.phaseName}) — all tasks done, needs verification`);
       return {
         currentTask: {
           taskId: `phase-${phase.phaseNumber}-verify`,
@@ -70,7 +80,7 @@ export function selectNextTaskNode(state) {
   }
 
   // All phases complete
-  console.log("   🎉 ALL TASKS COMPLETE!");
+  agentLog.log("   🎉 ALL TASKS COMPLETE!");
   return {
     currentTask: null,
     currentPhase: "done",
@@ -81,6 +91,7 @@ export function selectNextTaskNode(state) {
  * Router: decides where to go after task selection
  */
 export function selectNextTaskRouter(state) {
+  if (state.error || state.currentPhase === "failed") return "__end__";
   if (state.currentPhase === "done") return "presentToUser";
   if (state.currentPhase === "phase_verification") return "phaseVerification";
   if (state.currentTask) return "contextBuilder";
