@@ -25,7 +25,7 @@ export function createApi(url, token) {
     try {
       response = await fetch(base + route, {
         method, body, redirect: raw ? "manual" : "error",
-        headers: { authorization: `Bearer ${token}`, ...headers },
+        headers: { ...(token && { authorization: `Bearer ${token}` }), ...headers },
         signal: signal || AbortSignal.timeout(60000),
       });
     } catch (error) {

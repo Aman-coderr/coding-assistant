@@ -141,3 +141,34 @@ test("CLI login, event following, download, preview, history, cancel, and logout
   await run(["logout"]);
   await assert.rejects(stat(path.join(root, "config", "credentials.json")), { code: "ENOENT" });
 });
+
+test("login defaults to production and honors environment and flag overrides", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "devforge-login-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = fileURLToPath(new URL("../src/index.js", import.meta.url));
+  const token = "a".repeat(43);
+  const cases = [
+    { target: "https://devforge-ai-iqv3.onrender.com" },
+    { envUrl: "https://env.example", target: "https://env.example" },
+    { envUrl: "https://env.example", flag: "https://flag.example", target: "https://flag.example" },
+  ];
+  for (const { target, envUrl, flag } of cases) {
+    const stub = `globalThis.fetch = async url => {
+      if (url !== ${JSON.stringify(target + "/auth/login")}) throw Error("Unexpected server URL");
+      return Response.json({ owner: "fixture" });
+    };`;
+    const child = spawn(process.execPath, [
+      "--import", `data:text/javascript,${encodeURIComponent(stub)}`, bin, "login",
+      "--token-stdin", ...(flag ? ["--api-url", flag] : []),
+    ], {
+      env: { ...process.env, DEVFORGE_CONFIG_DIR: root, DEVFORGE_API_URL: envUrl || "" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.end(token + "\n");
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    assert.equal(await new Promise(resolve => child.once("close", resolve)), 0, stderr);
+    const saved = JSON.parse(await readFile(path.join(root, "credentials.json"), "utf8"));
+    assert.equal(saved.apiUrl, target);
+  }
+});

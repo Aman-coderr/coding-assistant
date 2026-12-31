@@ -79,7 +79,8 @@ export async function callGemini({
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
       signal?.throwIfAborted();
-      const maxOutputTokens = resources ? await resources.reserveTokens(inputEstimate) : undefined;
+      const reservation = await resources?.reserveTokens(inputEstimate);
+      const maxOutputTokens = reservation?.maxOutputTokens;
       const response = await client.models.generateContent({
         model: modelName,
         contents: fullPrompt,
@@ -99,7 +100,7 @@ export async function callGemini({
         + (usageMetadata?.thoughtsTokenCount || 0);
       if (resources && Number.isSafeInteger(usageMetadata?.totalTokenCount)) {
         const observed = Math.max(usageMetadata.totalTokenCount, inputTokens + outputTokens);
-        await resources.settleTokens(inputEstimate + maxOutputTokens * 2 - observed);
+        await resources.settleTokens(inputEstimate + maxOutputTokens * 2 - observed, reservation.day);
       }
 
       // Gemini 2.5 Flash: $0.15/1M input, $0.60/1M output

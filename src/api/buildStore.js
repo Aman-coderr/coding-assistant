@@ -1,10 +1,15 @@
-import { ResourceLimitError } from "../utils/resourcePolicy.js";
+import { ResourceLimitError, resourcePolicy } from "../utils/resourcePolicy.js";
+import { accountKey, createAuthStore } from "./authStore.js";
 const prefix = "devforge:api:v1:";
 const record = id => `${prefix}build:${id}`;
 export const buildLeaseKey = id => `${record(id)}:lease`;
 const events = id => `${record(id)}:events`;
 const ownerKey = owner => `${prefix}owner:${encodeURIComponent(owner)}`;
-const tokenKey = hash => `${prefix}token:${hash}`;
+const statsKey = owner => `${ownerKey(owner)}:usage`;
+const dailyBuilds = `${prefix}daily-builds:`;
+const dailySandbox = `${prefix}sandbox-ms:`;
+const dailyTokens = `${prefix}daily-tokens:`;
+const minimumModelOutputTokens = 128;
 
 const globalActive = `${prefix}active`;
 const userActive = owner => `${ownerKey(owner)}:active`;
@@ -14,25 +19,41 @@ const redisTime = `
   local time = redis.call('TIME')
   local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 `;
+const utcDay = `
+  ${redisTime}
+  local day = math.floor(now / 86400000)
+  local dayEnd = (day + 1) * 86400000
+  local retryAfter = math.ceil((dayEnd - now) / 1000)
+`;
 
 const admission = `
-  ${redisTime}
+  ${utcDay}
   if ARGV[8] == 'false' or redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
+  if redis.call('HGET', KEYS[11], 'status') == 'suspended' then return -5 end
   if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
   redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
   redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now)
   if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[5]) then return -2 end
   if redis.call('ZCARD', KEYS[4]) >= tonumber(ARGV[6]) then return -3 end
+  if tonumber(redis.call('GET', KEYS[9] .. day) or '0') + ${minimumModelOutputTokens * 2} > tonumber(ARGV[12]) then
+    return {-7, retryAfter}
+  end
   if ARGV[4] ~= '' then
-    local day = math.floor(now / 86400000)
     local budget = tonumber(redis.call('GET', KEYS[7] .. day) or '0')
-    if budget + tonumber(ARGV[9]) > tonumber(ARGV[10]) then return -4 end
+    if budget + tonumber(ARGV[9]) > tonumber(ARGV[10]) then return {-4, retryAfter} end
     local dailyKey = KEYS[5] .. ':daily:' .. day
     if tonumber(redis.call('GET', dailyKey) or '0') >= tonumber(ARGV[7]) then
-      return math.ceil(((day + 1) * 86400000 - now) / 1000) + 1
+      return {-8, retryAfter}
     end
+    local globalDailyKey = KEYS[8] .. day
+    if tonumber(redis.call('GET', globalDailyKey) or '0') >= tonumber(ARGV[11]) then
+      return {-6, retryAfter}
+    end
+    redis.call('INCR', globalDailyKey)
+    redis.call('PEXPIREAT', globalDailyKey, dayEnd)
     redis.call('INCR', dailyKey)
-    redis.call('PEXPIREAT', dailyKey, (day + 1) * 86400000)
+    redis.call('PEXPIREAT', dailyKey, dayEnd)
+    redis.call('HINCRBY', KEYS[10], 'builds', 1)
     redis.call('HSET', KEYS[1], 'data', ARGV[4])
     redis.call('ZADD', KEYS[5], now, ARGV[1])
     redis.call('ZREMRANGEBYRANK', KEYS[5], 0, -51)
@@ -91,23 +112,48 @@ const reconcile = `
 `;
 
 export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
-  const { enabled = true, global = 2, perUser = 1, daily = 2, api = 120,
-    sandboxBudgetMs = 7200000, sandboxReservationMs = 1200000, llmTokens = 120000, orphanGraceMs = 120000 } = policy;
+  const { enabled, global, perUser, daily, globalDaily, api, sandboxBudgetMs, sandboxPerBuildMs,
+    sandboxReservationMs = 1200000, llmTokens, globalLlmTokens, orphanGraceMs } = { ...resourcePolicy(), ...policy };
   async function admit(build, token, fresh = false) {
-    const result = await redis.eval(admission, {
-      keys: [record(build.id), buildLeaseKey(build.id), globalActive, userActive(build.owner), ownerKey(build.owner), paused, `${prefix}sandbox-ms:`],
-      arguments: [build.id, token, String(leaseMs), fresh ? JSON.stringify(build) : "", String(global), String(perUser), String(daily), String(enabled), String(sandboxReservationMs), String(sandboxBudgetMs)],
+    const outcome = await redis.eval(admission, {
+      keys: [
+        record(build.id), buildLeaseKey(build.id), globalActive, userActive(build.owner), ownerKey(build.owner),
+        paused, dailySandbox, dailyBuilds, dailyTokens, statsKey(build.owner), accountKey(build.owner),
+      ],
+      arguments: [
+        build.id, token, String(leaseMs), fresh ? JSON.stringify(build) : "", String(global), String(perUser),
+        String(daily), String(enabled), String(sandboxReservationMs), String(sandboxBudgetMs), String(globalDaily),
+        String(globalLlmTokens),
+      ],
     });
+    const [result, retryAfter] = Array.isArray(outcome) ? outcome : [outcome];
     if (result === -1) throw new ResourceLimitError("Builds are temporarily paused", 60, 503);
     if (result === -2) throw new ResourceLimitError("All build slots are currently in use");
-    if (result === -4) throw new ResourceLimitError("The daily sandbox budget is exhausted");
+    if (result === -4) throw new ResourceLimitError("The daily sandbox budget is exhausted", retryAfter);
     if (result === -3) throw new ResourceLimitError("You already have the maximum number of active builds");
-    if (result > 1) throw new ResourceLimitError("Your daily build limit has been reached", result - 1);
+    if (result === -5) throw new ResourceLimitError("Account suspended", 60, 403);
+    if (result === -6) throw new ResourceLimitError("The global daily build limit has been reached", retryAfter);
+    if (result === -7) throw new ResourceLimitError("The global daily model token budget is exhausted", retryAfter);
+    if (result === -8) throw new ResourceLimitError("Your daily build limit has been reached", retryAfter);
     return result === 1;
   }
   const keys = id => [record(id), buildLeaseKey(id), events(id)];
   return {
+    ...createAuthStore(redis),
     admit,
+    async usage(owner) {
+      const [buildsUsedToday, activeBuilds, totalBuilds, llmTokens, sandboxReservedMs] = await redis.eval(`
+        ${utcDay}
+        redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+        local stats = redis.call('HMGET', KEYS[3], 'builds', 'llmTokens', 'sandboxReservedMs')
+        return {tonumber(redis.call('GET', KEYS[1] .. day) or '0'), redis.call('ZCARD', KEYS[2]),
+          tonumber(stats[1] or '0'), tonumber(stats[2] or '0'), tonumber(stats[3] or '0')}
+      `, { keys: [`${ownerKey(owner)}:daily:`, userActive(owner), statsKey(owner)], arguments: [] });
+      return {
+        buildsUsedToday, dailyBuildLimit: daily, remainingBuilds: Math.max(0, daily - buildsUsedToday),
+        activeBuilds, totalBuilds, llmTokens, sandboxReservedMs,
+      };
+    },
     async allowRequest(owner) {
       return redis.eval(`
         local requests = redis.call('INCR', KEYS[1])
@@ -116,44 +162,66 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
         return math.max(1, redis.call('TTL', KEYS[1]))
       `, { keys: [`${ownerKey(owner)}:requests`], arguments: [String(api)] });
     },
-    async reserveSandbox(id, token, duration) {
+    async reserveSandbox(id, token, duration, owner) {
       const result = await redis.eval(`
-        ${redisTime}
+        ${utcDay}
         if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
         if ARGV[4] == 'false' or redis.call('EXISTS', KEYS[2]) == 1 then return -1 end
-        local day = math.floor(now / 86400000)
         local key = KEYS[3] .. day
         if tonumber(redis.call('GET', key) or '0') + tonumber(ARGV[2]) > tonumber(ARGV[3]) then return -2 end
+        if tonumber(redis.call('GET', KEYS[4]) or '0') + tonumber(ARGV[2]) > tonumber(ARGV[5]) then return -3 end
         redis.call('INCRBY', key, ARGV[2])
-        redis.call('PEXPIREAT', key, (day + 1) * 86400000)
+        redis.call('PEXPIREAT', key, dayEnd)
+        redis.call('INCRBY', KEYS[4], ARGV[2])
+        redis.call('HINCRBY', KEYS[5], 'sandboxReservedMs', ARGV[2])
         return 1
-      `, { keys: [buildLeaseKey(id), paused, `${prefix}sandbox-ms:`], arguments: [token, String(duration), String(sandboxBudgetMs), String(enabled)] });
+      `, {
+        keys: [buildLeaseKey(id), paused, dailySandbox, `${record(id)}:sandbox-ms`, statsKey(owner)],
+        arguments: [token, String(duration), String(sandboxBudgetMs), String(enabled), String(sandboxPerBuildMs)],
+      });
       if (result === -1) throw new ResourceLimitError("Builds are temporarily paused", 60, 503);
       if (result === -2) throw new ResourceLimitError("The daily sandbox budget is exhausted");
+      if (result === -3) throw new ResourceLimitError("The build's sandbox runtime budget is exhausted");
       if (!result) throw new Error("Execution lease lost before sandbox allocation");
     },
-    async reserveTokens(id, token, input, output) {
-      const remaining = await redis.eval(`
-        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return -1 end
+    async reserveTokens(id, token, input, output, owner) {
+      const [remaining, day] = await redis.eval(`
+        ${utcDay}
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {-1, day} end
         local used = tonumber(redis.call('GET', KEYS[2]) or '0')
+        local globalKey = KEYS[3] .. day
+        local globalUsed = tonumber(redis.call('GET', globalKey) or '0')
         local input = tonumber(ARGV[2])
-        local output = math.min(tonumber(ARGV[3]), math.floor((tonumber(ARGV[4]) - used - input) / 2))
-        if output < 128 then return 0 end
-        redis.call('INCRBY', KEYS[2], input + output * 2)
-        return output
-      `, { keys: [buildLeaseKey(id), `${record(id)}:tokens`], arguments: [token, String(input), String(output), String(llmTokens)] });
-      if (remaining < 0) throw new Error("Execution lease lost before model invocation");
+        local available = math.min(tonumber(ARGV[4]) - used, tonumber(ARGV[5]) - globalUsed)
+        local output = math.min(tonumber(ARGV[3]), math.floor((available - input) / 2))
+        if output < ${minimumModelOutputTokens} then return {0, day} end
+        local reserved = input + output * 2
+        redis.call('INCRBY', KEYS[2], reserved)
+        redis.call('INCRBY', globalKey, reserved)
+        redis.call('PEXPIREAT', globalKey, dayEnd)
+        redis.call('HINCRBY', KEYS[4], 'llmTokens', reserved)
+        return {output, day}
+      `, {
+        keys: [buildLeaseKey(id), `${record(id)}:tokens`, dailyTokens, statsKey(owner)],
+        arguments: [token, String(input), String(output), String(llmTokens), String(globalLlmTokens)],
+      });
+      if (remaining === -1) throw new Error("Execution lease lost before model invocation");
       if (!remaining) throw new Error("LLM_TOKEN_LIMIT: The build exceeded its model token budget");
-      return remaining;
+      return { maxOutputTokens: remaining, day };
     },
-    async settleTokens(id, token, unused) {
+    async settleTokens(id, token, unused, day, owner) {
       if (!unused) return;
       await redis.eval(`
         if redis.call('GET', KEYS[1]) == ARGV[1] then
           redis.call('DECRBY', KEYS[2], ARGV[2])
+          if redis.call('EXISTS', KEYS[3]) == 1 then redis.call('DECRBY', KEYS[3], ARGV[2]) end
+          redis.call('HINCRBY', KEYS[4], 'llmTokens', -tonumber(ARGV[2]))
         end
         return 1
-      `, { keys: [buildLeaseKey(id), `${record(id)}:tokens`], arguments: [token, String(unused)] });
+      `, {
+        keys: [buildLeaseKey(id), `${record(id)}:tokens`, dailyTokens + day, statsKey(owner)],
+        arguments: [token, String(unused)],
+      });
     },
     async trackSandbox(id, sandboxId) {
       await redis.zAdd(sandboxRegistry, [{ score: Date.now() + orphanGraceMs, value: JSON.stringify([id, sandboxId]) }]);
@@ -249,8 +317,5 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
       const entries = await redis.zRangeByScore(events(id), `(${cursor}`, "+inf");
       return entries.map(entry => JSON.parse(entry));
     },
-    ownerForToken: hash => redis.get(tokenKey(hash)),
-    issueToken: (hash, owner) => redis.set(tokenKey(hash), owner, { NX: true }),
-    revokeToken: hash => redis.del(tokenKey(hash)),
   };
 }

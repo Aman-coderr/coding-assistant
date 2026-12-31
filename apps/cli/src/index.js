@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
-import { createApi, normalizeApiUrl } from "./api.js";
-import { loadCredentials, removeCredentials, saveCredentials } from "./config.js";
+import { loadCredentials } from "./config.js";
+import { authenticate, logout, productionApiUrl, signIn } from "./auth.js";
 import { extractArchive } from "./archive.js";
 import { followBuild, showStatus } from "./progress.js";
 import { openPreview } from "./preview.js";
@@ -31,8 +31,11 @@ function prompt(question, { hidden = false } = {}) {
 
 const help = `DevForge AI CLI
 
-  devforge login [--api-url URL] [--token-stdin]
+  devforge signup [--api-url URL]
+  devforge login [--api-url URL] [--token | --token-stdin]
   devforge logout
+  devforge whoami
+  devforge usage
   devforge build "Describe the app" [--no-follow]
   devforge status <build-id>
   devforge resume <build-id> [--no-follow]
@@ -42,7 +45,8 @@ const help = `DevForge AI CLI
   devforge history
   devforge --version
 
-Set DEVFORGE_API_URL or pass --api-url when logging in.`;
+Default API: ${productionApiUrl}
+Use DEVFORGE_API_URL or --api-url at signup or login to connect to another server.`;
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -51,6 +55,7 @@ async function main() {
       version: { type: "boolean", short: "v" },
       "api-url": { type: "string" },
       "token-stdin": { type: "boolean" },
+      token: { type: "boolean" },
       "no-follow": { type: "boolean" },
       output: { type: "string", short: "o" },
     },
@@ -59,26 +64,24 @@ async function main() {
   const [command, ...args] = positionals;
   if (values.version) return console.log(version);
   if (values.help || !command) return console.log(help);
-  if (command === "logout") {
-    await removeCredentials();
-    return console.log("Logged out on this device.");
+  if (command === "logout") return logout();
+  if (command === "login" || command === "signup") {
+    await signIn(command, values, prompt, await loadCredentials());
+    return;
   }
-  if (command === "login") {
-    const previous = await loadCredentials();
-    const apiUrl = normalizeApiUrl(values["api-url"] || process.env.DEVFORGE_API_URL || previous?.apiUrl);
-    if (!process.stdin.isTTY && !values["token-stdin"]) throw new Error("For non-interactive login, provide the token via --token-stdin.");
-    const token = await prompt(values["token-stdin"] ? "" : "DevForge access token: ", { hidden: true });
-    if (!token || !/^[\w-]{43}$/.test(token)) throw new Error("Enter a valid DevForge access token.");
-    await createApi(apiUrl, token).json("/auth/login", {});
-    await saveCredentials(apiUrl, token);
-    return console.log("Logged in to DevForge.");
-  }
-  if (!["build", "status", "resume", "cancel", "download", "preview", "history"].includes(command)) {
+  if (!["build", "status", "resume", "cancel", "download", "preview", "history", "whoami", "usage"].includes(command)) {
     throw new Error("Unknown command. Use devforge --help.");
   }
-  const credentials = await loadCredentials();
-  if (!credentials?.token) throw new Error("Run devforge login first.");
-  const api = createApi(credentials.apiUrl, credentials.token);
+  const api = await authenticate(values, prompt);
+  if (command === "whoami") {
+    const { email, owner } = await api.json("/auth/me");
+    console.log(email ? `Email: ${email}` : `Owner: ${owner}`);
+    return console.log("Account status: Active\nSession status: Authenticated");
+  }
+  if (command === "usage") {
+    const { buildsUsedToday, dailyBuildLimit, remainingBuilds, activeBuilds } = await api.json("/auth/usage");
+    return console.log(`Builds used today: ${buildsUsedToday}/${dailyBuildLimit}\nRemaining builds: ${remainingBuilds}\nActive builds: ${activeBuilds}`);
+  }
   if (command === "history") {
     const { builds } = await api.json("/build/history");
     if (!builds.length) return console.log("No builds yet.");
@@ -126,7 +129,11 @@ async function main() {
 }
 
 main().catch(error => {
+  if (error.name === "ExitPromptError") {
+    process.exitCode = 130;
+    return;
+  }
   const message = String(error.message || "Command failed.").replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ");
-  console.error(error.status === 401 ? "Access token rejected. Run devforge login with a valid token." : message);
+  console.error(message);
   process.exitCode = 1;
 });

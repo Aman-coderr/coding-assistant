@@ -1,37 +1,65 @@
 import { ResourceLimitError } from "../utils/resourcePolicy.js";
 import { previewProxy } from "./previewProxy.js";
-import { createHash } from "node:crypto";
+import { accountAuth } from "./accountAuth.js";
+import { hashToken } from "./authStore.js";
 import express from "express";
 import { normalizeAnswer } from "../agentRunner.js";
 import { BuildConflict, publicBuild, terminalStatuses } from "./buildService.js";
 import { ArtifactUnavailable } from "./projects.js";
 
-export const hashToken = token => createHash("sha256").update(token).digest("hex");
+export { hashToken };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const idleStatuses = new Set(["waiting", "interrupted", ...terminalStatuses]);
 
-export function createApp({ store, service, projects, pollMs = 2500, onError = () => {} }) {
+export function createApp({
+  store, service, projects, pollMs = 2500, onError = () => {},
+  authSettings, requireHttps = false, trustProxyHops = 0,
+}) {
   const app = express();
   app.disable("x-powered-by");
+  app.set("trust proxy", trustProxyHops);
   const json = express.json({ limit: "24kb" });
   app.get("/health", (_req, res) => res.json({ status: "ok" }));
   app.use((_req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+  app.use((req, res, next) => {
+    if (requireHttps && !req.secure) return res.status(403).json({ error: "Use HTTPS to access DevForge" });
+    next();
+  });
 
   async function authenticate(req, res, next) {
     const token = req.get("authorization")?.match(/^Bearer ([\w-]{43})$/i)?.[1];
     const tokenHash = token && hashToken(token);
-    const owner = tokenHash && await store.ownerForToken(tokenHash);
-    if (!owner) return res.status(401).json({ error: "An approved access token is required" });
-    const wait = await store.allowRequest(owner);
-    if (wait) throw new ResourceLimitError("Too many requests. Try again shortly.", wait);
-    req.auth = { owner, tokenHash };
+    const identity = tokenHash && await store.tokenIdentity(tokenHash);
+    if (!identity) return res.status(401).json({ error: "Sign in with a valid DevForge session or access token" });
+    req.auth = { ...identity, tokenHash };
     next();
   }
 
-  app.post("/auth/login", authenticate, (req, res) => res.json({ owner: req.auth.owner }));
-  app.get("/auth/me", authenticate, (req, res) => res.json({ owner: req.auth.owner }));
-  app.use("/build", authenticate);
+  async function rateLimitOwner(req, _res, next) {
+    const wait = await store.allowRequest(req.auth.owner);
+    if (wait) throw new ResourceLimitError("Too many requests. Try again shortly.", wait);
+    next();
+  }
+
+  const accounts = accountAuth(store, authSettings);
+  app.post("/auth/register", json, accounts.register);
+  app.post("/auth/login", (req, res, next) => {
+    if (!req.get("authorization")) return next("route");
+    return authenticate(req, res, next);
+  }, rateLimitOwner, (req, res) => res.json({ owner: req.auth.owner }));
+  app.post("/auth/login", json, accounts.login);
+  app.post("/auth/logout", authenticate, async (req, res) => {
+    if (req.auth.session) await store.revokeToken(req.auth.tokenHash);
+    res.sendStatus(204);
+  });
+  app.get("/auth/me", authenticate, rateLimitOwner, (req, res) => {
+    const { owner, email } = req.auth;
+    res.json(email ? { owner, email, emailVerified: false, accountStatus: "active" } : { owner });
+  });
+  app.get("/auth/session", authenticate, rateLimitOwner, (_req, res) => res.json({ authenticated: true }));
+  app.get("/auth/usage", authenticate, rateLimitOwner, async (req, res) => res.json(await store.usage(req.auth.owner)));
+  app.use("/build", authenticate, rateLimitOwner);
 
   app.get("/build/history", async (req, res) => {
     const builds = await store.history(req.auth.owner);
@@ -116,7 +144,7 @@ export function createApp({ store, service, projects, pollMs = 2500, onError = (
       if (stopped) return;
       try {
         if (Date.now() - lastHeartbeat >= 15000) {
-          if (await store.ownerForToken(req.auth.tokenHash) !== req.auth.owner) return res.end();
+          if ((await store.tokenIdentity(req.auth.tokenHash))?.owner !== req.auth.owner) return res.end();
           res.write(": heartbeat\n\n");
           lastHeartbeat = Date.now();
         }

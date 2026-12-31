@@ -51,7 +51,10 @@ function testStore(tokens) {
     async get(id) { return records.get(id); },
     async reconcile(id) { return records.get(id); },
     async history(owner) { return [...records.values()].filter(build => build.owner === owner); },
-    async ownerForToken(hash) { return tokens.get(hash); },
+    async tokenIdentity(hash) {
+      const owner = tokens.get(hash);
+      return owner ? { owner, email: null, session: false } : null;
+    },
     async acquire(id, token) {
       if (leases.has(id)) return false;
       leases.set(id, token);

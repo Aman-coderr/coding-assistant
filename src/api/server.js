@@ -5,6 +5,7 @@ import { buildGraph, createCheckpointer } from "../config/graph.js";
 import { createAgentRunner } from "../agentRunner.js";
 import { initGemini } from "../utils/gemini.js";
 import { e2bSettings } from "../utils/e2bSandbox.js";
+import { accountAuthSettings } from "./accountAuth.js";
 import { createApp } from "./app.js";
 import { createBuildService } from "./buildService.js";
 import { createBuildStore } from "./buildStore.js";
@@ -24,6 +25,8 @@ async function start() {
     throw new Error("PORT, TOKEN_BUDGET, or BUILD_TIMEOUT_MS is invalid");
   }
   const policy = { ...resourcePolicy(), sandboxReservationMs: sandboxSettings.timeoutMs };
+  const authSettings = accountAuthSettings();
+  const trustProxyHops = integerSetting("TRUST_PROXY_HOPS", 0, { min: 0, max: 10 });
   integerSetting("MAX_TASK_RETRIES", 2, { min: 0, max: 20 });
   integerSetting("MAX_COMMAND_TIMEOUT_MS", 120000, { max: 120000 });
   integerSetting("MAX_PROJECT_BYTES", 25 * 1024 * 1024, { max: 25 * 1024 * 1024 });
@@ -34,7 +37,10 @@ async function start() {
   const projects = createProjects(process.env.PROJECT_DIR, storage);
   const onError = message => console.error(message);
   const service = createBuildService({ store, runner, projects, tokenBudget, timeoutMs, maxOutputTokens: policy.llmOutputTokens, onError });
-  const server = createApp({ store, service, projects, onError }).listen(port, "0.0.0.0", () => {
+  const server = createApp({
+    store, service, projects, onError, authSettings, trustProxyHops,
+    requireHttps: process.env.NODE_ENV === "production",
+  }).listen(port, "0.0.0.0", () => {
     console.log(`DevForge API listening on port ${port}`);
   });
   let sweeping = false;

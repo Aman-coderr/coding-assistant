@@ -1,7 +1,7 @@
 {
   "name": "devforge-ai-cli",
-  "version": "0.1.0",
-  "description": "Terminal client for the DevForge AI coding service",
+  "version": "0.1.0-beta.0",
+  "description": "DevForge AI CLI for starting and resuming hosted coding builds, following live progress, and downloading or previewing generated projects.",
   "type": "module",
   "bin": {
     "devforge": "./src/index.js"
@@ -14,9 +14,28 @@
   },
   "license": "ISC",
   "dependencies": {
+    "@inquirer/prompts": "^7.10.1",
     "yauzl": "^3.4.0"
   },
   "scripts": {
     "test": "node --test"
-  }
+  },
+  "author": "Aman Mahato",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aman-coderr/devforge-ai.git",
+    "directory": "apps/cli"
+  },
+  "homepage": "https://github.com/Aman-coderr/devforge-ai/tree/main/apps/cli",
+  "bugs": {
+    "url": "https://github.com/Aman-coderr/devforge-ai/issues"
+  },
+  "keywords": [
+    "devforge",
+    "cli",
+    "coding-agent",
+    "ai",
+    "code-generation",
+    "developer-tools"
+  ]
 }

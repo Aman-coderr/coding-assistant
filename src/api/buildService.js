@@ -66,13 +66,13 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
         signal: controller.signal,
         lease: { key: buildLeaseKey(build.id), token },
         resources: {
-          reserveSandbox: duration => store.reserveSandbox(build.id, token, duration),
+          reserveSandbox: duration => store.reserveSandbox(build.id, token, duration, build.owner),
           trackSandbox: async id => {
             sandboxId = id;
             await store.trackSandbox(build.id, id);
           },
-          reserveTokens: input => store.reserveTokens(build.id, token, input, maxOutputTokens),
-          settleTokens: unused => store.settleTokens(build.id, token, unused),
+          reserveTokens: input => store.reserveTokens(build.id, token, input, maxOutputTokens, build.owner),
+          settleTokens: (unused, day) => store.settleTokens(build.id, token, unused, day, build.owner),
           backup: (sandboxId, tag) => projects.backup?.(build.id, sandboxId, tag),
           restore: (state, backup) => projects.restore?.(build.id, state, backup),
         },
@@ -88,7 +88,7 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
         await settle(build, token, "interrupted", result.interrupted);
       } else if (result.state.error || result.state.currentPhase !== "done") {
         await projects.cleanup(result.state, build.id);
-        const reason = result.state.error?.match(/daily sandbox budget is exhausted|Builds are temporarily paused|Task retry limit reached/)?.[0];
+        const reason = result.state.error?.match(/The daily sandbox budget is exhausted|The build's sandbox runtime budget is exhausted|Builds are temporarily paused|Task retry limit reached/)?.[0];
         await settle(build, token, "failed", reason || "The agent could not complete this build");
       } else {
         artifact = await withAgentContext({ signal: controller.signal }, () => projects.complete(build.id, result.state, controller.signal));
