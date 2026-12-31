@@ -1,6 +1,6 @@
 {
   "name": "devforge-ai-cli",
-  "version": "0.1.0-beta.0",
+  "version": "0.1.1",
   "description": "DevForge AI CLI for starting and resuming hosted coding builds, following live progress, and downloading or previewing generated projects.",
   "type": "module",
   "bin": {

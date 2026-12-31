@@ -2,12 +2,12 @@
 
 Use `devforge` to start coding builds, follow progress, answer clarification questions, download source code, and open private previews.
 
-## Install the beta
+## Install
 
 Node.js 22 or newer is required.
 
 ```bash
-npm install -g devforge-ai-cli@beta
+npm install -g devforge-ai-cli
 devforge --version
 ```
 

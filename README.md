@@ -80,12 +80,12 @@ devforge usage
 
 Render Free services can spin down after 15 minutes without inbound traffic. A cold start can take about a minute. Local files are lost on restart. If a build is interrupted, use `devforge resume <build-id>` after the service wakes. Redis retains checkpoints, and R2 lets supported builds recover source files when the E2B workspace expires. [Render Free service limits](https://render.com/docs/free)
 
-## Install and use the CLI beta
+## Install and use the CLI
 
-Once the beta is published, install it with Node.js 22 or newer:
+Install the CLI with Node.js 22 or newer.
 
 ```bash
-npm install -g devforge-ai-cli@beta
+npm install -g devforge-ai-cli
 devforge signup
 devforge build "Build a frontend-only task tracker"
 ```
@@ -108,7 +108,7 @@ The CLI stores the server URL and bearer credential in `~/.config/devforge/crede
 
 Use `devforge download <build-id> --output <new-directory>` to extract an archive. The destination must be new. Use `devforge preview <build-id>` to start a loopback-only browser preview. Keep that terminal open during preview. Ctrl+C during a build detaches the CLI from progress, and `devforge cancel <build-id>` requests cancellation.
 
-The CLI runs directly from JavaScript. In `apps/cli`, run `npm pack --dry-run` to inspect the package or `npm pack` to build the tarball. After the backend is deployed and verified, a package maintainer can bump to an unused prerelease version and run `npm publish --tag beta` to release it.
+The CLI runs directly from JavaScript. In `apps/cli`, run `npm pack --dry-run` to inspect the package or `npm pack` to build the tarball. After verifying the backend, a package maintainer can publish an unused stable version with `npm publish --tag latest` or a prerelease with `npm publish --tag beta`.
 
 ## Hosted resource limits
 
