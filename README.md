@@ -82,6 +82,10 @@ devforge usage
 
 Render Free services can spin down after 15 minutes without inbound traffic. A cold start can take about a minute. Local files are lost on restart. If a build is interrupted, use `devforge resume <build-id>` after the service wakes. Redis retains checkpoints, and R2 lets supported builds recover source files when the E2B workspace expires. [Render Free service limits](https://render.com/docs/free)
 
+### Enable MongoDB builds on Render
+
+MongoDB builds need `mongosh` and a MongoDB server inside the E2B sandbox. If the build logs show `mongosh_missing`, run `node scripts/build-e2b-mongodb-template.js` from the repository using an `E2B_API_KEY` from the same E2B team as your Render service. The command builds a template derived from `base`, installs MongoDB, and checks that the server answers on `127.0.0.1:27017`. Copy the printed `E2B_TEMPLATE` value into the Render service’s **Environment** settings, save and deploy, then start a new build. [E2B template build documentation](https://docs.e2b.dev/template/quickstart)
+
 ## Install and use the CLI
 
 Install the CLI with Node.js 22 or newer.
@@ -119,6 +123,8 @@ By default, DevForge accepts three registration attempts per IP per hour and fiv
 Each sandbox allocation reserves its full requested lifetime, including preview time, against the build's 40-minute default budget and the global 120-minute UTC-day budget. A sandbox defaults to a 20-minute lifetime. Early termination preserves the reservation. Running leases renew automatically. The background cleaner removes orphaned sandboxes after their grace period and lets completed previews remain active until they expire. E2B's timeout is the fallback if the API is offline.
 
 Hosted model calls reserve tokens in Redis before generation, including retries, against a default limit of 120,000 tokens per build and 1,200,000 globally per UTC day. The worker reconciles reported token usage and retains reservations for requests whose usage is unknown. `TOKEN_BUDGET` is the existing estimated cost budget. Provider billing and quota controls are configured separately.
+
+The Render Blueprint sets `LLM_TOKEN_LIMITS_ENABLED=false` during testing. This disables the per-build and global daily token quotas while DevForge continues to track usage. Set `LLM_TOKEN_LIMITS_ENABLED=true` and redeploy to enforce both quotas again. Usage collected during testing counts when enforcement resumes.
 
 Set `BUILDS_ENABLED=false` to stop admitting builds on a server. To pause admissions and new sandbox allocations across all connected API instances without a redeploy, use:
 

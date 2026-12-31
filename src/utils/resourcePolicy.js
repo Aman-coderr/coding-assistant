@@ -17,6 +17,8 @@ export function integerSetting(name, fallback, { min = 1, max = 2147483647 } = {
 export function resourcePolicy() {
   const enabled = process.env.BUILDS_ENABLED || "true";
   if (!["true", "false"].includes(enabled)) throw new Error("BUILDS_ENABLED must be true or false");
+  const llmTokenLimits = process.env.LLM_TOKEN_LIMITS_ENABLED ?? "true";
+  if (!["true", "false"].includes(llmTokenLimits)) throw new Error("LLM_TOKEN_LIMITS_ENABLED must be true or false");
   return {
     enabled: enabled === "true",
     daily: integerSetting("MAX_BUILDS_PER_USER_PER_DAY", 2),
@@ -26,6 +28,7 @@ export function resourcePolicy() {
     api: integerSetting("MAX_API_REQUESTS_PER_USER_PER_MINUTE", 120),
     sandboxBudgetMs: integerSetting("MAX_GLOBAL_SANDBOX_MINUTES_PER_DAY", 120, { max: 100000 }) * 60000,
     sandboxPerBuildMs: integerSetting("MAX_SANDBOX_MINUTES_PER_BUILD", 40, { max: 100000 }) * 60000,
+    llmTokenLimitsEnabled: llmTokenLimits === "true",
     llmTokens: integerSetting("MAX_LLM_TOKENS_PER_BUILD", 120000, { min: 1024 }),
     globalLlmTokens: integerSetting("MAX_GLOBAL_LLM_TOKENS_PER_DAY", 1200000, { min: 1024 }),
     llmOutputTokens: integerSetting("MAX_LLM_OUTPUT_TOKENS_PER_CALL", 8192, { min: 256 }),

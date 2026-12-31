@@ -223,3 +223,19 @@ test("Redis atomically enforces per-owner, global, model and sandbox quotas", { 
   assert.equal(await next.admit(other, "resume", false), true);
   assert.equal((await next.usage(other.owner)).buildsUsedToday, 1);
 });
+
+test("testing mode bypasses model token quotas and retains usage for re-enabling them", { skip, timeout: 10000 }, async t => {
+  const policy = { llmTokens: 1200, globalLlmTokens: 1500, llmTokenLimitsEnabled: false };
+  const { redis, store } = await fixture(t, policy);
+  const first = { owner: "tester", id: "first", status: "queued" };
+  assert.equal(await store.admit(first, first.id, true), true);
+  const reservation = await store.reserveTokens(first.id, first.id, 1400, 300, first.owner);
+  assert.equal(reservation.maxOutputTokens, 300);
+  await store.settleTokens(first.id, first.id, 100, reservation.day, first.owner);
+  assert.equal((await store.usage(first.owner)).llmTokens, 1900);
+
+  const second = { owner: "other", id: "second", status: "queued" };
+  const enforced = createBuildStore(redis, 45000, { ...policy, llmTokenLimitsEnabled: true });
+  await assert.rejects(enforced.admit(second, second.id, true), /global daily model token budget/);
+  assert.equal(await store.admit(second, second.id, true), true);
+});

@@ -21,6 +21,8 @@ services:
         value: 'false'
       - key: GEMINI_MODEL
         value: gemini-3.5-flash
+      - key: LLM_TOKEN_LIMITS_ENABLED
+        value: 'false'
       - key: GEMINI_API_KEY
         sync: false
       - key: E2B_API_KEY

@@ -35,7 +35,7 @@ const admission = `
   redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now)
   if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[5]) then return -2 end
   if redis.call('ZCARD', KEYS[4]) >= tonumber(ARGV[6]) then return -3 end
-  if tonumber(redis.call('GET', KEYS[9] .. day) or '0') + ${minimumModelOutputTokens * 2} > tonumber(ARGV[12]) then
+  if ARGV[13] == 'true' and tonumber(redis.call('GET', KEYS[9] .. day) or '0') + ${minimumModelOutputTokens * 2} > tonumber(ARGV[12]) then
     return {-7, retryAfter}
   end
   if ARGV[4] ~= '' then
@@ -113,7 +113,7 @@ const reconcile = `
 
 export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
   const { enabled, global, perUser, daily, globalDaily, api, sandboxBudgetMs, sandboxPerBuildMs,
-    sandboxReservationMs = 1200000, llmTokens, globalLlmTokens, orphanGraceMs } = { ...resourcePolicy(), ...policy };
+    sandboxReservationMs = 1200000, llmTokenLimitsEnabled, llmTokens, globalLlmTokens, orphanGraceMs } = { ...resourcePolicy(), ...policy };
   async function admit(build, token, fresh = false) {
     const outcome = await redis.eval(admission, {
       keys: [
@@ -123,7 +123,7 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
       arguments: [
         build.id, token, String(leaseMs), fresh ? JSON.stringify(build) : "", String(global), String(perUser),
         String(daily), String(enabled), String(sandboxReservationMs), String(sandboxBudgetMs), String(globalDaily),
-        String(globalLlmTokens),
+        String(globalLlmTokens), String(llmTokenLimitsEnabled),
       ],
     });
     const [result, retryAfter] = Array.isArray(outcome) ? outcome : [outcome];
@@ -188,12 +188,15 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
       const [remaining, day] = await redis.eval(`
         ${utcDay}
         if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {-1, day} end
-        local used = tonumber(redis.call('GET', KEYS[2]) or '0')
         local globalKey = KEYS[3] .. day
-        local globalUsed = tonumber(redis.call('GET', globalKey) or '0')
         local input = tonumber(ARGV[2])
-        local available = math.min(tonumber(ARGV[4]) - used, tonumber(ARGV[5]) - globalUsed)
-        local output = math.min(tonumber(ARGV[3]), math.floor((available - input) / 2))
+        local output = tonumber(ARGV[3])
+        if ARGV[6] == 'true' then
+          local used = tonumber(redis.call('GET', KEYS[2]) or '0')
+          local globalUsed = tonumber(redis.call('GET', globalKey) or '0')
+          local available = math.min(tonumber(ARGV[4]) - used, tonumber(ARGV[5]) - globalUsed)
+          output = math.min(output, math.floor((available - input) / 2))
+        end
         if output < ${minimumModelOutputTokens} then return {0, day} end
         local reserved = input + output * 2
         redis.call('INCRBY', KEYS[2], reserved)
@@ -203,7 +206,7 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
         return {output, day}
       `, {
         keys: [buildLeaseKey(id), `${record(id)}:tokens`, dailyTokens, statsKey(owner)],
-        arguments: [token, String(input), String(output), String(llmTokens), String(globalLlmTokens)],
+        arguments: [token, String(input), String(output), String(llmTokens), String(globalLlmTokens), String(llmTokenLimitsEnabled)],
       });
       if (remaining === -1) throw new Error("Execution lease lost before model invocation");
       if (!remaining) throw new Error("LLM_TOKEN_LIMIT: The build exceeded its model token budget");
