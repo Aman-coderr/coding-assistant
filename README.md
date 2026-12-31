@@ -120,6 +120,8 @@ The CLI runs directly from JavaScript. In `apps/cli`, run `npm pack --dry-run` t
 
 By default, DevForge accepts three registration attempts per IP per hour and five failed login attempts per IP per 15 minutes. It accepts two new builds per user and ten globally per UTC day, with one running build per user and two running globally. Resuming uses a running slot without consuming a new daily build. These limits also apply to manually issued tokens where applicable.
 
+The Render Blueprint sets `DAILY_BUILD_LIMITS_ENABLED=false` during testing. DevForge continues counting new builds and reports the daily quota as disabled in `devforge usage`. Set `DAILY_BUILD_LIMITS_ENABLED=true` and redeploy to enforce the per-account and global daily build quotas again. Builds started earlier that UTC day count toward the restored quotas.
+
 Each sandbox allocation reserves its full requested lifetime, including preview time, against the build's 40-minute default budget and the global 120-minute UTC-day budget. A sandbox defaults to a 20-minute lifetime. Early termination preserves the reservation. Running leases renew automatically. The background cleaner removes orphaned sandboxes after their grace period and lets completed previews remain active until they expire. E2B's timeout is the fallback if the API is offline.
 
 Hosted model calls reserve tokens in Redis before generation, including retries, against a default limit of 120,000 tokens per build and 1,200,000 globally per UTC day. The worker reconciles reported token usage and retains reservations for requests whose usage is unknown. `TOKEN_BUDGET` is the existing estimated cost budget. Provider billing and quota controls are configured separately.

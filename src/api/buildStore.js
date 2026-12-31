@@ -42,12 +42,14 @@ const admission = `
     local budget = tonumber(redis.call('GET', KEYS[7] .. day) or '0')
     if budget + tonumber(ARGV[9]) > tonumber(ARGV[10]) then return {-4, retryAfter} end
     local dailyKey = KEYS[5] .. ':daily:' .. day
-    if tonumber(redis.call('GET', dailyKey) or '0') >= tonumber(ARGV[7]) then
-      return {-8, retryAfter}
-    end
     local globalDailyKey = KEYS[8] .. day
-    if tonumber(redis.call('GET', globalDailyKey) or '0') >= tonumber(ARGV[11]) then
-      return {-6, retryAfter}
+    if ARGV[14] == 'true' then
+      if tonumber(redis.call('GET', dailyKey) or '0') >= tonumber(ARGV[7]) then
+        return {-8, retryAfter}
+      end
+      if tonumber(redis.call('GET', globalDailyKey) or '0') >= tonumber(ARGV[11]) then
+        return {-6, retryAfter}
+      end
     end
     redis.call('INCR', globalDailyKey)
     redis.call('PEXPIREAT', globalDailyKey, dayEnd)
@@ -112,7 +114,7 @@ const reconcile = `
 `;
 
 export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
-  const { enabled, global, perUser, daily, globalDaily, api, sandboxBudgetMs, sandboxPerBuildMs,
+  const { enabled, global, perUser, dailyBuildLimitsEnabled, daily, globalDaily, api, sandboxBudgetMs, sandboxPerBuildMs,
     sandboxReservationMs = 1200000, llmTokenLimitsEnabled, llmTokens, globalLlmTokens, orphanGraceMs } = { ...resourcePolicy(), ...policy };
   async function admit(build, token, fresh = false) {
     const outcome = await redis.eval(admission, {
@@ -123,7 +125,7 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
       arguments: [
         build.id, token, String(leaseMs), fresh ? JSON.stringify(build) : "", String(global), String(perUser),
         String(daily), String(enabled), String(sandboxReservationMs), String(sandboxBudgetMs), String(globalDaily),
-        String(globalLlmTokens), String(llmTokenLimitsEnabled),
+        String(globalLlmTokens), String(llmTokenLimitsEnabled), String(dailyBuildLimitsEnabled),
       ],
     });
     const [result, retryAfter] = Array.isArray(outcome) ? outcome : [outcome];
@@ -150,7 +152,9 @@ export function createBuildStore(redis, leaseMs = 45000, policy = {}) {
           tonumber(stats[1] or '0'), tonumber(stats[2] or '0'), tonumber(stats[3] or '0')}
       `, { keys: [`${ownerKey(owner)}:daily:`, userActive(owner), statsKey(owner)], arguments: [] });
       return {
-        buildsUsedToday, dailyBuildLimit: daily, remainingBuilds: Math.max(0, daily - buildsUsedToday),
+        buildsUsedToday,
+        dailyBuildLimit: dailyBuildLimitsEnabled ? daily : null,
+        remainingBuilds: dailyBuildLimitsEnabled ? Math.max(0, daily - buildsUsedToday) : null,
         activeBuilds, totalBuilds, llmTokens, sandboxReservedMs,
       };
     },

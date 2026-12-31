@@ -44,6 +44,7 @@ test("CLI login, event following, download, preview, history, cancel, and logout
     if (req.headers.authorization !== `Bearer ${token}`) return res.writeHead(401).end();
     const result = data => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
     if (req.url === "/auth/login") return result({ owner: "fixture" });
+    if (req.url === "/auth/usage") return result({ buildsUsedToday: 3, dailyBuildLimit: null, remainingBuilds: null, activeBuilds: 0 });
     if (req.url === "/build/start") return result({ id, status: "queued" });
     if (req.url === "/build/history") return result({ builds: [{ id, status }] });
     if (req.url.endsWith("/status")) return result({ id, status, downloadAvailable: true, preview: { access: "private" } });
@@ -102,6 +103,7 @@ test("CLI login, event following, download, preview, history, cancel, and logout
     return Buffer.concat(output).toString();
   }
   await run(["login", "--api-url", apiUrl, "--token-stdin"], token + "\n");
+  assert.equal(await run(["usage"]), "Builds used today: 3\nDaily build limit: disabled\nActive builds: 0\n");
   if (process.platform !== "win32") assert.equal((await stat(path.join(root, "config", "credentials.json"))).mode & 0o777, 0o600);
   const progress = await run(["build", "Fixture"]);
   assert.match(progress, /plannerAgent/);

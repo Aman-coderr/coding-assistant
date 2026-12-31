@@ -17,10 +17,13 @@ export function integerSetting(name, fallback, { min = 1, max = 2147483647 } = {
 export function resourcePolicy() {
   const enabled = process.env.BUILDS_ENABLED || "true";
   if (!["true", "false"].includes(enabled)) throw new Error("BUILDS_ENABLED must be true or false");
+  const dailyBuildLimits = process.env.DAILY_BUILD_LIMITS_ENABLED ?? "true";
+  if (!["true", "false"].includes(dailyBuildLimits)) throw new Error("DAILY_BUILD_LIMITS_ENABLED must be true or false");
   const llmTokenLimits = process.env.LLM_TOKEN_LIMITS_ENABLED ?? "true";
   if (!["true", "false"].includes(llmTokenLimits)) throw new Error("LLM_TOKEN_LIMITS_ENABLED must be true or false");
   return {
     enabled: enabled === "true",
+    dailyBuildLimitsEnabled: dailyBuildLimits === "true",
     daily: integerSetting("MAX_BUILDS_PER_USER_PER_DAY", 2),
     globalDaily: integerSetting("MAX_GLOBAL_BUILDS_PER_DAY", 10),
     perUser: integerSetting("MAX_CONCURRENT_BUILDS_PER_USER", 1),

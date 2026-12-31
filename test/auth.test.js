@@ -239,3 +239,21 @@ test("testing mode bypasses model token quotas and retains usage for re-enabling
   await assert.rejects(enforced.admit(second, second.id, true), /global daily model token budget/);
   assert.equal(await store.admit(second, second.id, true), true);
 });
+
+test("disabled daily build quotas still track usage and allow consecutive builds", { skip, timeout: 10000 }, async t => {
+  const policy = { daily: 1, globalDaily: 1, dailyBuildLimitsEnabled: false };
+  const { redis, store } = await fixture(t, policy);
+  for (const id of ["first", "second"]) {
+    assert.equal(await store.admit({ owner: "tester", id, status: "queued" }, id, true), true);
+    await store.release(id, id, "tester");
+  }
+  const usage = await store.usage("tester");
+  assert.equal(usage.buildsUsedToday, 2);
+  assert.equal(usage.dailyBuildLimit, null);
+  assert.equal(usage.remainingBuilds, null);
+
+  const enforced = createBuildStore(redis, 45000, { ...policy, dailyBuildLimitsEnabled: true });
+  for (const [owner, message] of [["tester", /Your daily build limit/], ["other", /global daily build limit/]]) {
+    await assert.rejects(enforced.admit({ owner, id: "third", status: "queued" }, "third", true), message);
+  }
+});

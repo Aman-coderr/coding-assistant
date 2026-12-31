@@ -80,6 +80,9 @@ async function main() {
   }
   if (command === "usage") {
     const { buildsUsedToday, dailyBuildLimit, remainingBuilds, activeBuilds } = await api.json("/auth/usage");
+    if (dailyBuildLimit === null) {
+      return console.log(`Builds used today: ${buildsUsedToday}\nDaily build limit: disabled\nActive builds: ${activeBuilds}`);
+    }
     return console.log(`Builds used today: ${buildsUsedToday}/${dailyBuildLimit}\nRemaining builds: ${remainingBuilds}\nActive builds: ${activeBuilds}`);
   }
   if (command === "history") {
