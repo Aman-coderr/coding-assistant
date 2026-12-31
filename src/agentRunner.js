@@ -1,6 +1,7 @@
 import { Command } from "@langchain/langgraph";
 import { getSandboxInfo, reconnectSandbox } from "./utils/sandboxManager.js";
 import { withAgentContext } from "./utils/agentLog.js";
+import { sanitizeBuildText } from "./utils/sanitizeBuildText.js";
 
 const graphConfig = threadId => ({ configurable: { thread_id: threadId }, recursionLimit: 500 });
 
@@ -97,8 +98,14 @@ export function createAgentRunner(graph) {
             }
           }
           if (agent === "executorAgent") {
-            await onEvent({ type: "test_completed", result: update.executionResult?.result });
-            if (update.executionResult?.result === "fail") await onEvent({ type: "task_failed", message: "Task verification failed" });
+            const { result, errors } = update.executionResult || {};
+            await onEvent({ type: "test_completed", result });
+            if (result === "fail") {
+              const detail = sanitizeBuildText(errors)?.trim().replace(/\s+/g, " ").slice(0, 600);
+              const message = detail ? `Task verification failed. ${detail}` : "Task verification failed";
+              onDiagnostic?.("warn", "task_verification_failed", { node: agent, message });
+              await onEvent({ type: "task_failed", message });
+            }
           }
           if (update.phaseRepair?.message) {
             const { phaseNumber, status, message } = update.phaseRepair;

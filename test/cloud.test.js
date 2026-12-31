@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { closeSync, openSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile as writeLocalFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
+import { Annotation, MemorySaver, StateGraph, START, END } from "@langchain/langgraph";
 import { FileNotFoundError, Sandbox } from "e2b";
 import { createAgentRunner } from "../src/agentRunner.js";
 import { describeBuildError } from "../src/api/buildDiagnostics.js";
 import { coderAgentNode } from "../src/agents/coderAgent.js";
+import { executorAgentNode } from "../src/agents/executorAgent.js";
 import { buildGraph } from "../src/config/graph.js";
+import { AgentState } from "../src/config/state.js";
 import { setupSandboxNode } from "../src/nodes/setupSandbox.js";
 import { sandboxHealthCheckNode, sandboxHealthRouter } from "../src/nodes/sandboxHealthCheck.js";
 import { phaseVerificationNode } from "../src/nodes/phaseVerification.js";
@@ -159,6 +165,69 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
     public: false,
   });
   assert.ok(commands.includes("npm start"));
+  await t.test("executor loads valid modules and streams sanitized verification failures", async subtest => {
+    const root = await mkdtemp(path.join(tmpdir(), "devforge-import-"));
+    subtest.after(() => rm(root, { recursive: true, force: true }));
+    subtest.after(() => { phaseCommand = undefined; });
+    const file = "backend/src/validate.js";
+    await mkdir(path.join(root, "backend/src"), { recursive: true });
+    await writeLocalFile(path.join(root, "backend/package.json"), '{"type":"module"}');
+    phaseCommand = command => {
+      if (!command.startsWith("node --check ") && !command.startsWith("cd /app/backend && node ")) return;
+      const stderr = path.join(root, "stderr.log");
+      const fd = openSync(stderr, "w");
+      try {
+        const result = spawnSync("sh", ["-c", command.replaceAll("/app/", `${root}/`)], { stdio: ["ignore", "ignore", fd] });
+        if (result.error) throw result.error;
+        return { exitCode: result.status, stderr: readFileSync(stderr, "utf8") };
+      } finally {
+        closeSync(fd);
+      }
+    };
+
+    const graph = new StateGraph(AgentState)
+      .addNode("fixture", () => ({
+        sandboxId: id,
+        currentTask: { taskId: "middleware-1", filesToCreate: [file] },
+        coderOutput: { files: [{ path: file }] },
+      }))
+      .addNode("executorAgent", executorAgentNode)
+      .addEdge(START, "fixture")
+      .addEdge("fixture", "executorAgent")
+      .addEdge("executorAgent", END)
+      .compile({ checkpointer: new MemorySaver() });
+    const runner = createAgentRunner(graph);
+    async function runImport(threadId, code) {
+      await writeFile(id, file, code);
+      await writeLocalFile(path.join(root, file), code);
+      const events = [];
+      const diagnostics = [];
+      const { state } = await runner.run({
+        threadId, requirement: "Build a fixture", tokenBudget: 2,
+        onEvent: event => events.push(event),
+        onDiagnostic: (_level, event, details) => diagnostics.push({ event, ...details }),
+      });
+      return { execution: state.executionResult, events, diagnostics };
+    }
+
+    const valid = await runImport("valid-runtime-import", "export const valid = true;");
+    assert.equal(valid.execution.result, "pass", valid.execution.errors);
+    assert.match(valid.execution.output, /imports successfully/);
+    assert.ok(!valid.events.some(event => event.type === "task_failed"));
+
+    const runtime = await runImport("failing-runtime-import", 'throw new Error("fixture runtime failure. token=fixture-private-value");');
+    assert.equal(runtime.execution.result, "fail");
+    const failure = runtime.events.find(event => event.type === "task_failed");
+    assert.match(failure.message, /Runtime import for backend\/src\/validate.js exited 1.*fixture runtime failure/);
+    assert.match(failure.message, /\[redacted credential\]/);
+    assert.doesNotMatch(JSON.stringify(runtime), /fixture-private-value|agentLog is not defined/);
+    assert.ok(runtime.diagnostics.some(entry => entry.event === "task_verification_failed" && entry.message === failure.message));
+
+    const syntax = await runImport("failing-syntax-check", "export const = 1;");
+    assert.equal(syntax.execution.result, "fail");
+    assert.match(syntax.events.find(event => event.type === "task_failed").message, /Syntax check.*SyntaxError/);
+  });
+
   await t.test("rewriting the backend manifest preserves the blueprint dependencies", async subtest => {
     const task = { taskId: "setup-1", filesToCreate: ["backend/package.json"] };
     const dependencies = { mongoose: "^8.0.0", express: "^4.0.0" };

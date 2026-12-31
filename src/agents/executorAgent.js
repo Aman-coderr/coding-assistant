@@ -19,6 +19,11 @@ import { agentLog } from "../utils/agentLog.js";
  */
 
 import { executeCommand, readFile, getSandboxInfo } from "../utils/sandboxManager.js";
+import { sanitizeBuildText } from "../utils/sanitizeBuildText.js";
+
+function commandDetail(result) {
+  return sanitizeBuildText(result.stderr || result.stdout || "").trim();
+}
 
 export async function executorAgentNode(state) {
   agentLog.log("\n⚡ [Executor] Testing code...\n");
@@ -71,10 +76,10 @@ export async function executorAgentNode(state) {
     const result = await executeCommand(sandboxId, checkCmd, 10000);
     if (result.exitCode === 0) {
       outputs.push(`✓ ${filePath} syntax valid`);
-    } else if (result.stderr?.includes("SyntaxError")) {
-      errors.push(`Syntax error in ${filePath}: ${result.stderr.slice(0, 300)}`);
     } else {
-      outputs.push(`⚠ ${filePath} unresolved imports (will resolve after npm install)`);
+      const detail = commandDetail(result);
+      const syntaxError = detail.split("\n").find(line => line.startsWith("SyntaxError:"));
+      errors.push(`Syntax check for ${filePath} exited ${result.exitCode}. ${(syntaxError || detail).slice(0, 500)}`.trimEnd());
     }
   }
 
@@ -89,14 +94,14 @@ export async function executorAgentNode(state) {
   if (hasBackendFiles) {
     agentLog.log("   📦 Installing backend dependencies...");
     const installResult = await executeCommand(sandboxId, "cd /app/backend && npm install --no-audit --no-fund 2>&1", 60000);
-    if (installResult.exitCode) errors.push(`Backend npm install: ${(installResult.stderr || installResult.stdout).slice(-500)}`);
+    if (installResult.exitCode) errors.push(`Backend npm install exited ${installResult.exitCode}. ${commandDetail(installResult).slice(0, 500)}`.trimEnd());
     else outputs.push("✓ Backend npm install successful");
   }
 
   if (hasFrontendFiles) {
     agentLog.log("   📦 Installing frontend dependencies...");
     const installResult = await executeCommand(sandboxId, "cd /app/frontend && npm install --no-audit --no-fund 2>&1", 60000);
-    if (installResult.exitCode) errors.push(`Frontend npm install: ${(installResult.stderr || installResult.stdout).slice(-500)}`);
+    if (installResult.exitCode) errors.push(`Frontend npm install exited ${installResult.exitCode}. ${commandDetail(installResult).slice(0, 500)}`.trimEnd());
     else outputs.push("✓ Frontend npm install successful");
   }
 
@@ -129,20 +134,28 @@ export async function executorAgentNode(state) {
 
     // Safe to import — utility files, validators, helpers
     const filename = ("/app/" + filePath).replaceAll("'", "'\\''");
-    const testCmd = `cd /app/backend && node -e "import(require('node:url').pathToFileURL(process.argv[1]).href).then(() => agentLog.log('OK')).catch(e => { agentLog.error(e.message); process.exit(1); })" -- '${filename}'`;
+    const testCmd = `cd /app/backend && node --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      try {
+        await import(pathToFileURL(process.argv[1]).href);
+      } catch (error) {
+        console.error(error?.message ?? error);
+        process.exitCode = 1;
+      }
+    ' -- '${filename}'`;
     const result = await executeCommand(sandboxId, testCmd, 10000);
 
     if (result.exitCode === 0) {
       outputs.push(`✓ ${filePath} imports successfully`);
     } else {
-      const err = result.stderr || result.stdout;
+      const err = result.stderr || result.stdout || "";
       if (err.includes("ECONNREFUSED") || err.includes("ENOTFOUND") ||
         err.includes("ETIMEDOUT") || err.includes("ERR_MODULE_NOT_FOUND") ||
         err.includes("Cannot find module") || err.includes("DATABASE_URL") ||
         err.includes("secret") || err.includes("Cannot find package")) {
-        outputs.push(`⚠ ${filePath} needs running services: ${err.slice(0, 100)}`);
+        outputs.push(`⚠ ${filePath} needs running services: ${commandDetail(result).slice(0, 100)}`);
       } else {
-        errors.push(`Runtime error in ${filePath}: ${err.slice(0, 300)}`);
+        errors.push(`Runtime import for ${filePath} exited ${result.exitCode}. ${commandDetail(result).slice(0, 500)}`.trimEnd());
       }
     }
   }
@@ -151,17 +164,18 @@ export async function executorAgentNode(state) {
 }
 
 function buildResult(passed, outputs, errors) {
+  const sanitizedErrors = errors.map(sanitizeBuildText);
   agentLog.log(`\n   ${passed ? "✅" : "❌"} Execution ${passed ? "PASSED" : "FAILED"}`);
   outputs.forEach(o => agentLog.log(`   ${o}`));
-  if (errors.length) {
+  if (sanitizedErrors.length) {
     agentLog.log("   Errors:");
-    errors.forEach(e => agentLog.log(`   ❌ ${e}`));
+    sanitizedErrors.forEach(e => agentLog.log(`   ❌ ${e}`));
   }
   return {
     executionResult: {
       result: passed ? "pass" : "fail",
       output: outputs.join("\n"),
-      errors: errors.join("\n"),
+      errors: sanitizedErrors.join("\n"),
     },
   };
 }
