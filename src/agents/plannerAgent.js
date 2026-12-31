@@ -52,6 +52,7 @@ RULES:
 - Phase 4 tasks (frontend pages) are often parallelizable.
 - Give each task a unique taskId: "phaseName-number" (e.g., "setup-1", "backend-3").
 - Include a non-interactive verification command per phase that runs from the project root and exits successfully on pass. Do not start long-running servers.
+- The generated packages use ES modules. For a module-load check, use node --input-type=module -e 'await import("./backend/src/config/db.js")' or the equivalent path for the phase. For a syntax-only check, use node --check. Avoid CommonJS require() in verification commands for generated ES modules.
 - estimatedTokens = rough guess of how many output tokens the Coder will need.
 ${deploymentRule}
 - Require only the services in the blueprint; browser-only projects need no server or database tasks.`;

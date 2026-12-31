@@ -6,6 +6,7 @@ import { FileNotFoundError, Sandbox } from "e2b";
 import { describeBuildError } from "../src/api/buildDiagnostics.js";
 import { setupSandboxNode } from "../src/nodes/setupSandbox.js";
 import { sandboxHealthCheckNode, sandboxHealthRouter } from "../src/nodes/sandboxHealthCheck.js";
+import { phaseVerificationNode } from "../src/nodes/phaseVerification.js";
 import { withAgentContext } from "../src/utils/agentLog.js";
 import { RedisCheckpointer } from "../src/utils/redisCheckpointer.js";
 import {
@@ -87,6 +88,7 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
 
   const files = new Map();
   const commands = [];
+  let failModuleCheck = false;
   const client = {
     sandboxId: "mock-sandbox",
     getHost(port) { return `${port}-mock-sandbox.e2b.test`; },
@@ -111,6 +113,10 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
           options.onStdout(path.posix.normalize(file) + "\n");
         }
         if (command === "echo hello") options.onStdout("hello\n");
+        if (failModuleCheck && command.includes('await import("./backend/src/config/db.js")')) {
+          options.onStderr("Error [ERR_MODULE_NOT_FOUND]: module output\n");
+          return { exitCode: 1 };
+        }
         if (command.startsWith("mongosh")) {
           options.onStderr("bash: mongosh: command not found\n");
           throw Object.assign(new Error(`MongoDB probe failed using ${env.E2B_API_KEY}`), { exitCode: 127 });
@@ -140,6 +146,24 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
     public: false,
   });
   assert.ok(commands.includes("npm start"));
+  await t.test("phase verification loads saved ES-module checks and reports failures safely", async () => {
+    const state = { sandboxId: id, currentTask: { phase: {
+      phaseNumber: 1, verificationCommand: `node -e 'require("./backend/src/config/db.js")'`,
+    } } };
+    assert.equal((await phaseVerificationNode(state)).error, null);
+    assert.ok(commands.includes(`node --input-type=module -e 'await import("./backend/src/config/db.js")'`));
+
+    const diagnostics = [];
+    failModuleCheck = true;
+    const failure = await withAgentContext({
+      onDiagnostic: (_level, event, details) => diagnostics.push({ event, ...details }),
+    }, () => phaseVerificationNode(state));
+    assert.match(failure.error, /Verification command exited 1/);
+    assert.deepEqual(diagnostics, [{
+      event: "phase_verification_failed", node: "phaseVerification", phaseNumber: 1,
+      missingFiles: 0, exitCode: 1, commandError: "ERR_MODULE_NOT_FOUND",
+    }]);
+  });
   assert.equal(getSandboxInfo(id).provider, "e2b");
   await destroySandbox(id);
   assert.equal(getSandboxInfo(id), undefined);

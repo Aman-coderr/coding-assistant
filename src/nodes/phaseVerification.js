@@ -13,6 +13,13 @@ import { agentLog } from "../utils/agentLog.js";
 
 import { executeCommand, getFileList } from "../utils/sandboxManager.js";
 
+function moduleCheckCommand(command) {
+  // Older plans can contain a standalone CommonJS load check for a generated JS module.
+  const check = /^\s*node\s+-e\s+(['"])require\((['"])(\.\/(?:backend|frontend)\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.m?js)\2\);?\1\s*$/.exec(command);
+  if (!check || check[1] === check[2]) return command;
+  return `node --input-type=module -e 'await import("${check[3]}")'`;
+}
+
 export async function phaseVerificationNode(state) {
   agentLog.log("\n🏁 [Phase Verification] Checking phase integrity...\n");
 
@@ -42,17 +49,29 @@ export async function phaseVerificationNode(state) {
     }
   }
 
+  const missingFiles = errors.length;
+  let exitCode;
+  let commandError;
   // Run phase verification command if provided
   if (phase.verificationCommand && sandboxId) {
-    const result = await executeCommand(sandboxId, phase.verificationCommand, 15000);
+    const command = moduleCheckCommand(phase.verificationCommand);
+    const result = await executeCommand(sandboxId, command, 15000);
+    exitCode = result.exitCode;
     if (result.exitCode === 0) {
-      outputs.push(`✓ Verification command passed: ${phase.verificationCommand}`);
+      outputs.push(`✓ Verification command passed: ${command}`);
     } else {
-      errors.push(`Verification command exited ${result.exitCode}: ${result.stderr || result.stdout}`);
+      const output = result.stderr || result.stdout || "";
+      commandError = /\b(?:ERR_REQUIRE_ESM|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|SyntaxError|ReferenceError|TypeError)\b/.exec(output)?.[0];
+      errors.push(`Verification command exited ${result.exitCode}: ${output}`);
     }
   }
 
   const passed = errors.length === 0;
+  if (!passed) {
+    agentLog.diagnostic("error", "phase_verification_failed", {
+      node: "phaseVerification", phaseNumber: phase.phaseNumber, missingFiles, exitCode, commandError,
+    });
+  }
 
   agentLog.log(`   ${passed ? "✅" : "❌"} Phase ${phase.phaseNumber} (${phase.phaseName}): ${passed ? "PASSED" : "FAILED"}`);
   outputs.forEach(o => agentLog.log(`   ${o}`));
