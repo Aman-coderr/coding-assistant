@@ -19,7 +19,10 @@ export async function snapshotManagerNode(state) {
     return { error: "Saving a snapshot requires a sandbox and an active task" };
   }
 
-  const message = `Task ${currentTask.taskId}: ${currentTask.title}`;
+  const repairedPhase = currentTask.type === "phase_verification";
+  const message = repairedPhase
+    ? `Verified phase ${currentTask.phase.phaseNumber} after repair`
+    : `Task ${currentTask.taskId}: ${currentTask.title}`;
   const result = await snapshot(sandboxId, message);
 
   if (result.success) {
@@ -29,6 +32,16 @@ export async function snapshotManagerNode(state) {
   }
 
   const workspaceBackup = await agentContext()?.resources?.backup?.(sandboxId, result.tag);
+
+  if (repairedPhase) {
+    return {
+      workspaceBackup: workspaceBackup || state.workspaceBackup,
+      lastSnapshotTag: result.tag,
+      currentPhase: "phase_verified",
+      phaseRepair: null,
+      currentTask: null,
+    };
+  }
 
   return {
     workspaceBackup: workspaceBackup || state.workspaceBackup,

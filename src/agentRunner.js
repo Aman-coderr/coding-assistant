@@ -34,14 +34,24 @@ export function createAgentRunner(graph) {
           let restored = false;
           if (backup && resources?.restore) {
             for await (const saved of graph.getStateHistory(config, { limit: 100 })) {
-              if (saved.values.workspaceBackup?.key !== backup.key || saved.next[0] !== "selectNextTask") continue;
+              const next = saved.next[0];
+              const repairedSnapshot = next === "patternExtractor" && saved.values.currentPhase === "phase_verified";
+              if (saved.values.workspaceBackup?.key !== backup.key || (next !== "selectNextTask" && !repairedSnapshot)) continue;
               const workspace = await resources.restore(saved.values, backup);
               if (!workspace) break;
+              if (values.currentPhase === "phase_verification" && values.phaseRepair?.attempts) {
+                // Keep the retry budget when restored files precede the in-flight repair.
+                workspace.phaseRepair = { ...values.phaseRepair, installs: [], retriedCommand: false, history: [] };
+                workspace.taskStatuses = Object.fromEntries(Object.entries(values.taskStatuses || {}).filter(([key, status]) => {
+                  const phase = /^phase-(\d+)-verified$/.exec(key);
+                  return phase && Number(phase[1]) < values.phaseRepair.phaseNumber && status === "done";
+                }));
+              }
               const updated = await graph.updateState(saved.config, workspace, "snapshotManager");
               config = { ...config, ...updated, signal };
               restored = true;
               question = undefined;
-              await onEvent?.({ type: "sandbox_ready", message: "Restored the workspace from its last saved task" });
+              await onEvent?.({ type: "sandbox_ready", message: "Restored the workspace from its last saved checkpoint" });
               break;
             }
           }
@@ -89,6 +99,12 @@ export function createAgentRunner(graph) {
           if (agent === "executorAgent") {
             await onEvent({ type: "test_completed", result: update.executionResult?.result });
             if (update.executionResult?.result === "fail") await onEvent({ type: "task_failed", message: "Task verification failed" });
+          }
+          if (update.phaseRepair?.message) {
+            const { phaseNumber, status, message } = update.phaseRepair;
+            await onEvent({ type: "phase_repair", phaseNumber, status, message });
+          } else if (agent === "phaseVerification" && update.error) {
+            await onEvent({ type: "phase_repair", status: "failed", message: update.error });
           }
         }
       }

@@ -166,7 +166,7 @@ export function getSandboxInfo(id) {
   return metadata && { ...metadata, path: workspace, executionAvailable: true };
 }
 
-async function checkedPath(id, file) {
+async function checkedPath(id, file, exactPath = false) {
   if (typeof file !== "string" || !file || /[\x00-\x1f\\]/.test(file)
     || path.posix.isAbsolute(file) || file.split("/").includes("..")) {
     throw new Error("Expected a workspace-relative file path");
@@ -174,22 +174,24 @@ async function checkedPath(id, file) {
   const target = path.posix.join(workspace, file);
   if (!target.startsWith(`${workspace}/`)) throw new Error("File path is outside the workspace");
   const result = await executeCommand(id, `realpath -m -- ${quote(target)}`, 5000);
-  if (result.exitCode || !result.stdout.trim().startsWith(`${workspace}/`)) {
+  const resolved = result.stdout.trim();
+  if (result.exitCode || !resolved.startsWith(`${workspace}/`)) {
     throw new Error("File path resolves outside the workspace");
   }
-  return result.stdout.trim();
+  if (exactPath && resolved !== target) throw new Error("Repair paths must not contain symbolic links");
+  return resolved;
 }
 
-export async function writeFile(id, file, content) {
+export async function writeFile(id, file, content, { exactPath = false } = {}) {
   const { client } = entry(id);
   if (Buffer.byteLength(content) > projectLimit()) throw new Error("File exceeds the project size limit");
-  await client.files.write(await checkedPath(id, file), content);
+  await client.files.write(await checkedPath(id, file, exactPath), content);
 }
 
-export async function readFile(id, file) {
+export async function readFile(id, file, { exactPath = false } = {}) {
   const { client } = entry(id);
   try {
-    const stream = await client.files.read(await checkedPath(id, file), { format: "stream", signal: agentContext()?.signal });
+    const stream = await client.files.read(await checkedPath(id, file, exactPath), { format: "stream", signal: agentContext()?.signal });
     const chunks = [];
     const limit = projectLimit();
     let size = 0;

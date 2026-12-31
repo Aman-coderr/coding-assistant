@@ -105,8 +105,9 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
           lastNode, sandboxCreated: Boolean(sandboxId || result.state.sandboxId),
           sandboxHealthy: result.state.sandboxHealthy,
         });
-        await projects.cleanup(result.state, build.id);
-        const reason = result.state.error?.match(/The daily sandbox budget is exhausted|The build's sandbox runtime budget is exhausted|Builds are temporarily paused|Task retry limit reached/)?.[0];
+        const phaseFailure = result.state.phaseRepair?.status === "failed" && result.state.phaseRepair.message;
+        if (!phaseFailure) await projects.cleanup(result.state, build.id);
+        const reason = phaseFailure || result.state.error?.match(/The daily sandbox budget is exhausted|The build's sandbox runtime budget is exhausted|Builds are temporarily paused|Task retry limit reached/)?.[0];
         await settle(build, token, "failed", reason || "The agent could not complete this build");
       } else {
         artifact = await withAgentContext({ signal: controller.signal }, () => projects.complete(build.id, result.state, controller.signal));

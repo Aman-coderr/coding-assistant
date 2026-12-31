@@ -150,7 +150,10 @@ export function buildGraph(options = {}) {
 
   // Build context → code → index → review
   graph.addEdge("contextBuilder", "coderAgent");
-  graph.addConditionalEdges("coderAgent", state => state.error ? END : "updateRegistry", [END, "updateRegistry"]);
+  graph.addConditionalEdges("coderAgent", state => {
+    if (state.error) return END;
+    return state.currentTask?.type === "phase_verification" ? "phaseVerification" : "updateRegistry";
+  }, [END, "phaseVerification", "updateRegistry"]);
   graph.addEdge("updateRegistry", "reviewerAgent");
 
   // Review → approved/rejected/simplify
@@ -167,12 +170,17 @@ export function buildGraph(options = {}) {
   });
 
   // Snapshot → back to task selection
-  graph.addConditionalEdges("snapshotManager", state => state.error ? END : "selectNextTask", [END, "selectNextTask"]);
+  graph.addConditionalEdges("snapshotManager", state => {
+    if (state.error) return END;
+    return state.currentPhase === "phase_verified" ? "patternExtractor" : "selectNextTask";
+  }, [END, "patternExtractor", "selectNextTask"]);
 
   // Debug → fix/escalate
   graph.addConditionalEdges("debuggerAgent", debuggerRouter, {
     coderAgent: "coderAgent",
     humanEscalation: "humanEscalation",
+    phaseVerification: "phaseVerification",
+    __end__: END,
   });
 
   // Human escalation → skip/guide/simplify
@@ -188,6 +196,8 @@ export function buildGraph(options = {}) {
   // Phase verification → pattern extraction → compaction → next task
   graph.addConditionalEdges("phaseVerification", phaseVerificationRouter, {
     patternExtractor: "patternExtractor",
+    debuggerAgent: "debuggerAgent",
+    snapshotManager: "snapshotManager",
     __end__: END,
   });
 

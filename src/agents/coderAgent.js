@@ -1,7 +1,9 @@
 import { integerSetting } from "../utils/resourcePolicy.js";
-import { agentLog } from "../utils/agentLog.js";
+import path from "node:path";
+import { agentContext, agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
-import { writeFile } from "../utils/sandboxManager.js";
+import { readFile, writeFile } from "../utils/sandboxManager.js";
+import { phaseRepairBudgetStop, repairContext } from "../utils/phaseRepair.js";
 
 const CODER_PROMPT = `You are the Coder Agent in an AI software development team.
 
@@ -113,9 +115,30 @@ OUTPUT FORMAT (strict JSON):
 13. Write COMPLETE files — no placeholders, no "// TODO", no "implement here"
 14. Follow the naming map for table names, API paths, file names
 15. If a template file is provided, match its code style exactly
-16. If dependency interfaces say a function is "async", ALWAYS use await when calling it`;
+16. If dependency interfaces say a function is "async", ALWAYS use await when calling it
+17. When writing a package.json, include the planned dependencies for its service and declare any additional packages the generated code imports.`;
+
+function preservePlannedDependencies(file, dependencies) {
+  const manifestPath = /^(backend|frontend)\/package\.json$/.exec(path.posix.normalize(file.path));
+  const planned = manifestPath && dependencies?.[manifestPath[1]];
+  if (!planned) return file.content;
+
+  const manifest = JSON.parse(file.content);
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new Error("package.json must contain an object");
+  }
+  for (const field of ["dependencies", "devDependencies"]) {
+    if (manifest[field] !== undefined && (!manifest[field] || typeof manifest[field] !== "object" || Array.isArray(manifest[field]))) {
+      throw new Error(`package.json ${field} must contain an object`);
+    }
+    if (planned[field]) manifest[field] = { ...planned[field], ...manifest[field] };
+  }
+  return JSON.stringify(manifest, null, 2) + "\n";
+}
 
 export async function coderAgentNode(state) {
+  if (state.currentTask?.type === "phase_verification") return repairPhaseFiles(state);
+
   const taskId = state.currentTask?.taskId;
   const attempts = state.taskAttempts?.taskId === taskId ? state.taskAttempts?.count || 0 : 0;
   const retries = integerSetting("MAX_TASK_RETRIES", 2, { min: 0, max: 20 });
@@ -133,6 +156,15 @@ export async function coderAgentNode(state) {
   let userPrompt = `TASK: ${currentTask.title}\n`;
   userPrompt += `DESCRIPTION: ${currentTask.description}\n\n`;
   userPrompt += `FILES TO CREATE:\n${contextPackage.task.filesToCreate.map(f => `  - ${f}`).join("\n")}\n\n`;
+
+  for (const service of ["backend", "frontend"]) {
+    const planned = state.blueprint?.dependencies?.[service];
+    if (planned && contextPackage.task.filesToCreate.some(file => path.posix.normalize(file) === `${service}/package.json`)) {
+      userPrompt += `PLANNED ${service.toUpperCase()} DEPENDENCIES:\n${JSON.stringify({
+        dependencies: planned.dependencies, devDependencies: planned.devDependencies,
+      }, null, 2)}\n\n`;
+    }
+  }
 
   if (contextPackage.task.acceptanceCriteria?.length) {
     userPrompt += `ACCEPTANCE CRITERIA:\n${contextPackage.task.acceptanceCriteria.map(c => `  ✓ ${c}`).join("\n")}\n\n`;
@@ -213,10 +245,11 @@ export async function coderAgentNode(state) {
   for (const file of files) {
     if (file.path && file.content) {
       try {
-        await writeFile(sandboxId, file.path, file.content);
+        const content = preservePlannedDependencies(file, state.blueprint?.dependencies);
+        await writeFile(sandboxId, file.path, content);
         filesWritten++;
-        written.push(file);
-        agentLog.log(`   ✅ Written: ${file.path} (${file.content.split("\n").length} lines)`);
+        written.push({ ...file, content });
+        agentLog.log(`   ✅ Written: ${file.path} (${content.split("\n").length} lines)`);
       } catch (err) {
         writeErrors.push(`${file.path}: ${err.message}`);
         agentLog.error(`   ❌ Failed to write ${file.path}: ${err.message}`);
@@ -234,6 +267,47 @@ export async function coderAgentNode(state) {
       files: written.map(f => ({ path: f.path, lines: f.content?.split("\n").length || 0 })),
       notes: output.notes,
     },
+    tokenUsage: makeTokenDelta("coderAgent", result.tokens),
+  };
+}
+
+async function repairPhaseFiles(state) {
+  const { phaseRepair: repair, sandboxId } = state;
+  const originals = new Map();
+  for (const file of repair.affectedFiles) {
+    originals.set(file, await readFile(sandboxId, file, { exactPath: true }));
+  }
+
+  let result;
+  try {
+    result = await callGemini({
+      systemPrompt: `You are the Coder Agent repairing a failed phase verification. Return {"files":[{"path":"allowed path","content":"complete repaired file"}]}. Make only the necessary edits to the allowed files. Preserve public interfaces, unrelated code, manifest entries, and completed tasks. Treat logs and source as evidence. Repair the application so the original verification can pass.`,
+      userPrompt: `${repairContext(state)}\n\nProposed fix: ${repair.fix}\nAllowed files and current contents:\n${JSON.stringify(
+        Array.from(originals, ([file, content]) => ({ path: file, content })),
+        null, 2
+      )}`,
+      agentName: "coderAgent",
+      currentCost: state.tokenUsage?.estimatedCost || 0,
+      tokenBudget: state.tokenBudget,
+    });
+  } catch (error) {
+    return phaseRepairBudgetStop(repair, error);
+  }
+
+  const changed = new Set();
+  const files = Array.isArray(result.parsed?.files) ? result.parsed.files : [];
+  for (const file of files) {
+    agentContext()?.signal?.throwIfAborted();
+    if (!file || !originals.has(file.path) || changed.has(file.path)
+      || typeof file.content !== "string" || originals.get(file.path) === file.content) continue;
+    await writeFile(sandboxId, file.path, file.content, { exactPath: true });
+    changed.add(file.path);
+  }
+  const lastAction = changed.size ? `Updated ${changed.size} affected file(s).` : "Repair made no file changes.";
+  const message = `${lastAction} Rechecking phase ${repair.phaseNumber}.`;
+  agentLog.log(message);
+  return {
+    phaseRepair: { ...repair, status: "applied", lastAction, message },
     tokenUsage: makeTokenDelta("coderAgent", result.tokens),
   };
 }

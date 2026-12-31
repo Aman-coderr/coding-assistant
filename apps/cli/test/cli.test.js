@@ -63,7 +63,8 @@ test("CLI login, event following, download, preview, history, cancel, and logout
       if (cursors.length === 1) {
         status = "running";
         return res.writeHead(200, { "content-type": "text/event-stream" }).end(
-          'id: 1\nevent: agent_started\ndata: {"type":"agent_started","agent":"plannerAgent"}\n\n',
+          'id: 1\nevent: agent_started\ndata: {"type":"agent_started","agent":"plannerAgent"}\n\n' +
+          'id: 2\nevent: phase_repair\ndata: {"type":"phase_repair","message":"Phase 1 repair 1/3 scheduled. Verification command exited 1 (ERR_MODULE_NOT_FOUND mongoose)."}\n\n',
         );
       }
       status = "completed";
@@ -107,8 +108,9 @@ test("CLI login, event following, download, preview, history, cancel, and logout
   if (process.platform !== "win32") assert.equal((await stat(path.join(root, "config", "credentials.json"))).mode & 0o777, 0o600);
   const progress = await run(["build", "Fixture"]);
   assert.match(progress, /plannerAgent/);
+  assert.match(progress, /Phase 1 repair 1\/3 scheduled.*ERR_MODULE_NOT_FOUND mongoose/);
   assert.doesNotMatch(progress, /duplicate/);
-  assert.deepEqual(cursors, ["0", "1"]);
+  assert.deepEqual(cursors, ["0", "2"]);
   status = "running";
   simulateLostLease = true;
   assert.match(await run(["resume", id]), /completed/);

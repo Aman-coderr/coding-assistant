@@ -74,6 +74,7 @@ export function selectNextTaskNode(state) {
           type: "phase_verification",
           phase: phase,
         },
+        currentPhaseIndex: phase.phaseNumber - 1,
         currentPhase: "phase_verification",
       };
     }

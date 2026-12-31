@@ -236,7 +236,7 @@ async function run(checkpointer) {
     if (result.interrupted) throw new Error(result.interrupted);
     const finalState = result.state;
     if (finalState.error) {
-      if (finalState.sandboxMetadata?.provider === "e2b") {
+      if (finalState.sandboxMetadata?.provider === "e2b" && finalState.phaseRepair?.status !== "failed") {
         await destroySandbox(finalState.sandboxId).catch(() => console.warn("Sandbox cleanup deferred to E2B expiration"));
       }
       throw new Error(finalState.error);

@@ -579,20 +579,32 @@ export async function healthCheck(sandboxId) {
 // FILE OPERATIONS (local disk — instant)
 // ═══════════════════════════════════════════════════════════════
 
-export function writeFile(sandboxId, filePath, content) {
-  if (e2b.getSandboxInfo(sandboxId)) return e2b.writeFile(sandboxId, filePath, content);
+function exactWorkspacePath(root, file) {
+  let target = root;
+  for (const part of file.split("/")) {
+    if (!part || part === "." || part === "..") throw new Error("Expected a workspace-relative file path");
+    target = path.join(target, part);
+    if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error("Repair paths must not contain symbolic links");
+    }
+  }
+  return target;
+}
+
+export function writeFile(sandboxId, filePath, content, { exactPath = false } = {}) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.writeFile(sandboxId, filePath, content, { exactPath });
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
-  const fullPath = path.join(sandbox.path, filePath);
+  const fullPath = exactPath ? exactWorkspacePath(sandbox.path, filePath) : path.join(sandbox.path, filePath);
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
   fs.writeFileSync(fullPath, content, "utf-8");
 }
 
-export function readFile(sandboxId, filePath) {
-  if (e2b.getSandboxInfo(sandboxId)) return e2b.readFile(sandboxId, filePath);
+export function readFile(sandboxId, filePath, { exactPath = false } = {}) {
+  if (e2b.getSandboxInfo(sandboxId)) return e2b.readFile(sandboxId, filePath, { exactPath });
   const sandbox = sandboxes.get(sandboxId);
   if (!sandbox) throw new Error(`Sandbox ${sandboxId} not found`);
-  const fullPath = path.join(sandbox.path, filePath);
+  const fullPath = exactPath ? exactWorkspacePath(sandbox.path, filePath) : path.join(sandbox.path, filePath);
   if (!fs.existsSync(fullPath)) return null;
   return fs.readFileSync(fullPath, "utf-8");
 }

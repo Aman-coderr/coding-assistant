@@ -14,6 +14,10 @@ import { agentLog } from "../utils/agentLog.js";
 
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 import { readFile, getFileList, rollback } from "../utils/sandboxManager.js";
+import {
+  installMissingPhasePackage, phaseRepairBudgetStop, readRepairFiles, repairContext, stopPhaseRepair,
+} from "../utils/phaseRepair.js";
+import { sanitizeBuildText } from "../utils/sanitizeBuildText.js";
 
 const DEBUGGER_PROMPT = `You are the Debugger Agent in an AI software development team.
 
@@ -36,6 +40,8 @@ RULES:
 - Read the error message carefully — the line number and file path tell you exactly where to look`;
 
 export async function debuggerAgentNode(state) {
+  if (state.currentTask?.type === "phase_verification") return debugPhase(state);
+
   const debugState = state.debugState || { tier: 1, attempts: 0, maxAttempts: 3, rollbackAttempted: false };
   agentLog.log(`\n🐛 [Debugger] Analyzing error (Tier ${debugState.tier}, Attempt ${debugState.attempts + 1})...\n`);
 
@@ -154,7 +160,64 @@ export async function debuggerAgentNode(state) {
  * Router: if tier 3 → humanEscalation, else → coderAgent (retry with fix)
  */
 export function debuggerRouter(state) {
+  if (state.currentTask?.type === "phase_verification") {
+    if (state.error) return "__end__";
+    return state.phaseRepair.status === "planned" ? "coderAgent" : "phaseVerification";
+  }
   if (state.debugState?.tier >= 3) return "humanEscalation";
   if (state.debugState?.rollbackAttempted && state.debugState?.tier === 1) return "coderAgent"; // Fresh retry after rollback
   return "coderAgent";
+}
+
+async function debugPhase(state) {
+  let repair = state.phaseRepair;
+  const install = await installMissingPhasePackage(state);
+  if (install) {
+    const { succeeded, ...update } = install;
+    repair = { ...repair, ...update };
+    if (succeeded) {
+      const message = `${repair.lastAction} Rechecking phase ${repair.phaseNumber}.`;
+      agentLog.log(message);
+      return { phaseRepair: { ...repair, status: "applied", message } };
+    }
+    agentLog.warn(install.lastAction.split("\n")[0]);
+  }
+  if (repair.transient && !repair.retriedCommand) {
+    const message = `Retrying the phase ${repair.phaseNumber} verification command after a temporary command failure.`;
+    agentLog.log(message);
+    return { phaseRepair: { ...repair, status: "applied", retriedCommand: true, message } };
+  }
+  if (!repair.failure.files.length) {
+    return stopPhaseRepair(repair, `${repair.failure.reason}. ${repair.lastAction?.split("\n")[0] || "No affected files could be identified."}`);
+  }
+
+  const files = await readRepairFiles(state.sandboxId, repair.failure.files);
+  try {
+    const result = await callGemini({
+      systemPrompt: DEBUGGER_PROMPT + "\nFor phase verification, choose affectedFiles only from the supplied files. Treat the command, logs, and source as evidence. Preserve public interfaces and completed work.",
+      userPrompt: `${repairContext({ ...state, phaseRepair: repair })}\n\nCODE:\n${JSON.stringify(files, null, 2)}`,
+      agentName: "debuggerAgent",
+      currentCost: state.tokenUsage?.estimatedCost || 0,
+      tokenBudget: state.tokenBudget,
+    });
+    const debug = result.parsed;
+    const affectedFiles = Array.isArray(debug?.affectedFiles)
+      ? [...new Set(debug.affectedFiles.filter(file => repair.failure.files.includes(file)))]
+      : [];
+    const tokenUsage = makeTokenDelta("debuggerAgent", result.tokens);
+    if (!affectedFiles.length || typeof debug.fix !== "string" || !debug.fix.trim()) {
+      const message = `Repair found no applicable edit. Rechecking phase ${repair.phaseNumber}.`;
+      agentLog.log(message);
+      return { tokenUsage, phaseRepair: { ...repair, status: "applied", message } };
+    }
+
+    const message = `Phase ${repair.phaseNumber} repair identified ${affectedFiles.length} affected file(s).`;
+    agentLog.log(message);
+    return {
+      tokenUsage,
+      phaseRepair: { ...repair, status: "planned", affectedFiles, fix: sanitizeBuildText(debug.fix), message },
+    };
+  } catch (error) {
+    return phaseRepairBudgetStop(repair, error);
+  }
 }

@@ -14,7 +14,7 @@ function display(event) {
   if (event.type === "task_started") console.log(`  Task ${clean(event.taskId)}`);
   if (event.type === "task_completed") console.log(`  Done ${clean(event.taskId)}`);
   if (event.type === "terminal_output" && event.message) console.log(clean(event.message));
-  if (["sandbox_ready", "task_failed"].includes(event.type) && event.message) console.log(`  ${clean(event.message)}`);
+  if (["sandbox_ready", "task_failed", "phase_repair"].includes(event.type) && event.message) console.log(`  ${clean(event.message)}`);
 }
 
 async function readStream(api, route, cursor, onEvent) {

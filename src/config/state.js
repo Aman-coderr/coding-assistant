@@ -185,6 +185,11 @@ export const AgentState = Annotation.Root({
     default: () => ({ tier: 1, attempts: 0, maxAttempts: 3, rollbackAttempted: false }),
   }),
 
+  phaseRepair: Annotation({
+    reducer: (_, value) => value ?? null,
+    default: () => null,
+  }),
+
   // ─── USER FEEDBACK ────────────────────────────────────────
   userFeedback: Annotation({
     reducer: (existing, incoming) => {
