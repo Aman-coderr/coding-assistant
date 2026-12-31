@@ -3,7 +3,7 @@ import path from "node:path";
 import { agentContext, agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 import { readFile, writeFile } from "../utils/sandboxManager.js";
-import { phaseRepairBudgetStop, repairContext } from "../utils/phaseRepair.js";
+import { dependenciesChanged, logPhaseRepair, phaseRepairBudgetStop, repairContext } from "../utils/phaseRepair.js";
 
 const CODER_PROMPT = `You are the Coder Agent in an AI software development team.
 
@@ -282,7 +282,7 @@ async function repairPhaseFiles(state) {
   try {
     result = await callGemini({
       systemPrompt: `You are the Coder Agent repairing a failed phase verification. Return {"files":[{"path":"allowed path","content":"complete repaired file"}]}. Make only the necessary edits to the allowed files. Preserve public interfaces, unrelated code, manifest entries, and completed tasks. Treat logs and source as evidence. Repair the application so the original verification can pass.`,
-      userPrompt: `${repairContext(state)}\n\nProposed fix: ${repair.fix}\nAllowed files and current contents:\n${JSON.stringify(
+      userPrompt: `${await repairContext(state, repair.affectedFiles)}\n\nProposed fix: ${repair.fix}\nAllowed files and current contents:\n${JSON.stringify(
         Array.from(originals, ([file, content]) => ({ path: file, content })),
         null, 2
       )}`,
@@ -295,6 +295,7 @@ async function repairPhaseFiles(state) {
   }
 
   const changed = new Set();
+  const pendingInstalls = new Set(repair.pendingInstalls);
   const files = Array.isArray(result.parsed?.files) ? result.parsed.files : [];
   for (const file of files) {
     agentContext()?.signal?.throwIfAborted();
@@ -302,12 +303,20 @@ async function repairPhaseFiles(state) {
       || typeof file.content !== "string" || originals.get(file.path) === file.content) continue;
     await writeFile(sandboxId, file.path, file.content, { exactPath: true });
     changed.add(file.path);
+    const manifest = /^(backend|frontend)\/package\.json$/.exec(file.path);
+    if (manifest && dependenciesChanged(originals.get(file.path), file.content)) pendingInstalls.add(manifest[1]);
   }
   const lastAction = changed.size ? `Updated ${changed.size} affected file(s).` : "Repair made no file changes.";
   const message = `${lastAction} Rechecking phase ${repair.phaseNumber}.`;
   agentLog.log(message);
+  const applied = {
+    ...repair, status: "applied", lastAction, message, action: "edit_files",
+    modifiedFiles: [...new Set([...(repair.modifiedFiles || []), ...changed])],
+    pendingInstalls: [...pendingInstalls],
+  };
+  logPhaseRepair("phase_repair_applied", applied, { pendingInstalls: applied.pendingInstalls });
   return {
-    phaseRepair: { ...repair, status: "applied", lastAction, message },
+    phaseRepair: applied,
     tokenUsage: makeTokenDelta("coderAgent", result.tokens),
   };
 }

@@ -126,8 +126,9 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
         if (command.startsWith("find -P .")) {
           options.onStdout([...files.keys()].map(file => `.${file.slice("/app".length)}\0`).join(""));
         }
-        const phaseResult = phaseCommand?.(command);
+        const phaseResult = phaseCommand?.(command, options);
         if (phaseResult) {
+          if (phaseResult.stdout) options.onStdout(phaseResult.stdout);
           if (phaseResult.stderr) options.onStderr(phaseResult.stderr);
           return { exitCode: phaseResult.exitCode };
         }
@@ -268,10 +269,13 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
     assert.equal(failure.phaseRepair.status, "pending");
     assert.equal(failure.phaseRepair.failure.exitCode, 1);
     assert.match(failure.phaseRepair.failure.stderr, /Cannot find package 'mongoose'/);
-    assert.deepEqual(diagnostics, [{
-      event: "phase_verification_failed", node: "phaseVerification", phaseNumber: 1,
-      missingFiles: 0, exitCode: 1, commandError: "ERR_MODULE_NOT_FOUND", missingPackage: "mongoose",
-    }]);
+    const [verification, repairStarted] = diagnostics;
+    assert.equal(verification.event, "phase_verification_failed");
+    assert.equal(verification.commandError, "ERR_MODULE_NOT_FOUND");
+    assert.equal(verification.missingPackage, "mongoose");
+    assert.match(verification.rootError, /Cannot find package 'mongoose'/);
+    assert.equal(repairStarted.event, "phase_repair_started");
+    assert.equal(repairStarted.errorFingerprint, verification.errorFingerprint);
   });
 
   const dbFile = "backend/src/config/db.js";
@@ -291,17 +295,19 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
     const config = { configurable: { thread_id: threadId } };
     const events = [];
     const backups = [];
+    const diagnostics = [];
     await graph.updateState(config, {
       userRequirement: "Build a fixture", sandboxId: id, sandboxMetadata: { provider: "e2b" }, sandboxHealthy: true,
       tokenBudget,
       taskQueue: { phases },
-      taskStatuses: { "setup-db": "done", "setup-routes": "done" },
+      taskStatuses: Object.fromEntries(phases.flatMap(phase => phase.tasks.map(task => [task.taskId, "done"]))),
       workspaceBackup: { key: "task-backup" },
       lastSnapshotTag: "last-task",
       blueprint: { dependencies: { backend: { dependencies: { mongoose: "^8.0.0" } } } },
     }, "sandboxHealthCheck");
     const { state } = await createAgentRunner(graph).run({
       threadId, onEvent: event => events.push(event),
+      onDiagnostic: (_level, event, details) => diagnostics.push({ event, ...details }),
       resources: {
         reserveTokens: async () => ({ maxOutputTokens: 8192 }),
         backup: async (_sandbox, tag) => {
@@ -310,7 +316,7 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
         },
       },
     });
-    return { state, events, backups, graph, config };
+    return { state, events, backups, graph, config, diagnostics };
   }
 
   function mockModel(subtest, respond) {
@@ -389,8 +395,112 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
     assert.equal(state.taskStatuses["phase-1-verified"], "failed");
     assert.equal(state.taskStatuses["phase-2-verified"], undefined);
     assert.equal(state.lastSnapshotTag, "last-task");
-    assert.match(state.error, /ERR_MODULE_NOT_FOUND mongoose.*same failure recurred without progress/);
+    assert.match(state.error, /Cannot find package 'mongoose'.*same failure recurred without progress/);
     assert.equal(events.filter(event => event.type === "phase_repair").at(-1).status, "failed");
+  });
+
+  const vitePhase = {
+    phaseNumber: 4, phaseName: "Frontend", verificationCommand: "cd frontend && npm run build",
+    tasks: [{ taskId: "frontend-1", filesToCreate: ["frontend/src/main.jsx"] }],
+  };
+  const viteStdout = "\n> todo@1.0.0 build\n> vite build\n\nvite v5.4.21 building for production...\n";
+  await writeFile(id, "frontend/src/main.jsx", 'createRoot(document.getElementById("root")).render(<App />);');
+
+  await t.test("creates the omitted Vite HTML entry and reverifies in the same workspace", async subtest => {
+    let checks = 0;
+    phaseCommand = (command, options) => {
+      if (command !== vitePhase.verificationCommand) return;
+      assert.equal(options.cwd, "/app");
+      checks++;
+      if (files.has("/app/frontend/index.html")) return { exitCode: 0 };
+      return {
+        exitCode: 1, stdout: viteStdout + "✓ 0 modules transformed.\n",
+        stderr: 'x Build failed in 8ms\nerror during build:\nCould not resolve entry module "index.html".\n',
+      };
+    };
+    const model = mockModel(subtest, prompt => {
+      assert.match(prompt, /Extract these patterns/);
+      return {};
+    });
+    const { state, diagnostics } = await runPhaseBuild("vite-entry-recovery", [vitePhase]);
+    assert.equal(checks, 2);
+    assert.equal(state.error, null);
+    assert.equal(state.taskStatuses["phase-4-verified"], "done");
+    assert.equal(model.mock.calls.length, 1);
+    assert.match(files.get("/app/frontend/index.html"), /id="root".*src="\/src\/main.jsx"/s);
+    const before = diagnostics.find(entry => entry.event === "phase_repair_started");
+    const applied = diagnostics.find(entry => entry.event === "phase_repair_applied");
+    const after = diagnostics.find(entry => entry.event === "phase_repair_verification");
+    assert.equal(before.rootError, 'Could not resolve entry module "index.html".');
+    assert.deepEqual(applied.modifiedFiles, ["frontend/index.html"]);
+    assert.equal(applied.action, "create_vite_entry");
+    assert.equal(after.errorFingerprint, before.errorFingerprint);
+    assert.equal(after.result, "passed");
+    assert.equal(after.cwd, "/app");
+  });
+
+  await t.test("distinguishes root errors in stdout behind identical stderr summaries and ignores timing noise", async subtest => {
+    let checks = 0;
+    phaseCommand = command => {
+      if (command !== vitePhase.verificationCommand) return;
+      checks++;
+      return {
+        exitCode: 1,
+        stderr: `x Build failed in ${checks === 3 ? 11 : 8}ms\nerror during build:\n`,
+        stdout: viteStdout + (checks === 1
+          ? 'src/main.jsx (1:5): "TaskForm" is not exported by "src/Form.jsx".'
+          : 'src/main.jsx (1:7): Could not resolve "./Dashboard.jsx".'),
+      };
+    };
+    const model = mockModel(subtest, prompt => {
+      assert.match(prompt, /"path": "frontend\/package.json"/);
+      assert.match(prompt, /x Build failed in 8ms/);
+      assert.match(prompt, /not exported|Could not resolve/);
+      if (prompt.includes("OUTPUT FORMAT")) return { affectedFiles: ["frontend/src/main.jsx"], fix: "Inspect imports." };
+      return { files: [] };
+    });
+    const { state, diagnostics } = await runPhaseBuild("vite-fingerprint", [vitePhase]);
+    assert.equal(checks, 3);
+    assert.equal(model.mock.calls.length, 4);
+    assert.equal(state.phaseRepair.attempts, 2);
+    assert.match(state.error, /Could not resolve.*Dashboard.jsx.*same failure recurred/);
+    const errors = diagnostics.filter(entry => entry.event === "phase_verification_failed");
+    assert.notEqual(errors[0].errorFingerprint, errors[1].errorFingerprint);
+    assert.equal(errors[1].errorFingerprint, errors[2].errorFingerprint);
+    assert.deepEqual(errors[1].affectedFiles, ["frontend/src/main.jsx"]);
+  });
+
+  await t.test("installs changed manifest dependencies before checking the phase again", async subtest => {
+    const original = JSON.parse(files.get("/app/frontend/package.json"));
+    subtest.after(() => writeFile(id, "frontend/package.json", JSON.stringify(original)));
+    const sequence = [];
+    phaseCommand = command => {
+      if (command === vitePhase.verificationCommand) {
+        sequence.push("verify");
+        return sequence.includes("install") ? { exitCode: 0 }
+          : { exitCode: 1, stderr: 'npm error Missing script: "build"\n' };
+      }
+      if (command.startsWith("cd /app/frontend && npm install --ignore-scripts --include=dev")) {
+        sequence.push("install");
+        assert.equal(JSON.parse(files.get("/app/frontend/package.json")).dependencies.fixture, "1.0.0");
+        return { exitCode: 0 };
+      }
+    };
+    mockModel(subtest, prompt => {
+      if (prompt.includes("OUTPUT FORMAT")) return { affectedFiles: ["frontend/package.json"], fix: "Fix the manifest." };
+      if (prompt.includes("Extract these patterns")) return {};
+      return { files: [{
+        path: "frontend/package.json",
+        content: JSON.stringify({ ...original, scripts: { ...original.scripts, build: "vite build" }, dependencies: {
+          ...original.dependencies, fixture: "1.0.0",
+        } }),
+      }] };
+    });
+    const { state, diagnostics } = await runPhaseBuild("phase-manifest-install", [vitePhase]);
+    assert.equal(state.error, null);
+    assert.deepEqual(sequence, ["verify", "install", "verify"]);
+    assert.deepEqual(diagnostics.find(entry => entry.event === "phase_repair_applied").modifiedFiles, ["frontend/package.json"]);
+    assert.equal(diagnostics.find(entry => entry.event === "phase_repair_dependencies").exitCode, 0);
   });
 
   await t.test("reverifies a scoped coder repair without rerunning completed tasks", async subtest => {

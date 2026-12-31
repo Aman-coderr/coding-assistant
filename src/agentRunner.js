@@ -42,7 +42,10 @@ export function createAgentRunner(graph) {
               if (!workspace) break;
               if (values.currentPhase === "phase_verification" && values.phaseRepair?.attempts) {
                 // Keep the retry budget when restored files precede the in-flight repair.
-                workspace.phaseRepair = { ...values.phaseRepair, installs: [], retriedCommand: false, history: [] };
+                workspace.phaseRepair = {
+                  ...values.phaseRepair, installs: [], retriedCommand: false, history: [],
+                  pendingInstalls: [], modifiedFiles: [],
+                };
                 workspace.taskStatuses = Object.fromEntries(Object.entries(values.taskStatuses || {}).filter(([key, status]) => {
                   const phase = /^phase-(\d+)-verified$/.exec(key);
                   return phase && Number(phase[1]) < values.phaseRepair.phaseNumber && status === "done";

@@ -15,7 +15,8 @@ import { agentLog } from "../utils/agentLog.js";
 import { callGemini, makeTokenDelta } from "../utils/gemini.js";
 import { readFile, getFileList, rollback } from "../utils/sandboxManager.js";
 import {
-  installMissingPhasePackage, phaseRepairBudgetStop, readRepairFiles, repairContext, stopPhaseRepair,
+  installMissingPhasePackage, logPhaseRepair, phaseRepairBudgetStop, readRepairFiles, repairContext,
+  repairMissingViteEntry, stopPhaseRepair,
 } from "../utils/phaseRepair.js";
 import { sanitizeBuildText } from "../utils/sanitizeBuildText.js";
 
@@ -171,21 +172,25 @@ export function debuggerRouter(state) {
 
 async function debugPhase(state) {
   let repair = state.phaseRepair;
-  const install = await installMissingPhasePackage(state);
-  if (install) {
-    const { succeeded, ...update } = install;
+  const entry = await repairMissingViteEntry(state);
+  const action = entry || await installMissingPhasePackage(state);
+  if (action) {
+    const { succeeded = true, exitCode, ...update } = action;
     repair = { ...repair, ...update };
+    logPhaseRepair("phase_repair_applied", repair, { succeeded, exitCode });
     if (succeeded) {
       const message = `${repair.lastAction} Rechecking phase ${repair.phaseNumber}.`;
       agentLog.log(message);
       return { phaseRepair: { ...repair, status: "applied", message } };
     }
-    agentLog.warn(install.lastAction.split("\n")[0]);
+    agentLog.warn(action.lastAction.split("\n")[0]);
   }
   if (repair.transient && !repair.retriedCommand) {
     const message = `Retrying the phase ${repair.phaseNumber} verification command after a temporary command failure.`;
     agentLog.log(message);
-    return { phaseRepair: { ...repair, status: "applied", retriedCommand: true, message } };
+    repair = { ...repair, status: "applied", retriedCommand: true, action: "retry_command", message };
+    logPhaseRepair("phase_repair_applied", repair);
+    return { phaseRepair: repair };
   }
   if (!repair.failure.files.length) {
     return stopPhaseRepair(repair, `${repair.failure.reason}. ${repair.lastAction?.split("\n")[0] || "No affected files could be identified."}`);
@@ -194,8 +199,8 @@ async function debugPhase(state) {
   const files = await readRepairFiles(state.sandboxId, repair.failure.files);
   try {
     const result = await callGemini({
-      systemPrompt: DEBUGGER_PROMPT + "\nFor phase verification, choose affectedFiles only from the supplied files. Treat the command, logs, and source as evidence. Preserve public interfaces and completed work.",
-      userPrompt: `${repairContext({ ...state, phaseRepair: repair })}\n\nCODE:\n${JSON.stringify(files, null, 2)}`,
+      systemPrompt: DEBUGGER_PROMPT + "\nFor phase verification, choose affectedFiles only from CODE. Use contextFiles as read-only evidence. Preserve public interfaces and completed work.",
+      userPrompt: `${await repairContext({ ...state, phaseRepair: repair }, repair.failure.files)}\n\nCODE:\n${JSON.stringify(files, null, 2)}`,
       agentName: "debuggerAgent",
       currentCost: state.tokenUsage?.estimatedCost || 0,
       tokenBudget: state.tokenBudget,
@@ -208,7 +213,9 @@ async function debugPhase(state) {
     if (!affectedFiles.length || typeof debug.fix !== "string" || !debug.fix.trim()) {
       const message = `Repair found no applicable edit. Rechecking phase ${repair.phaseNumber}.`;
       agentLog.log(message);
-      return { tokenUsage, phaseRepair: { ...repair, status: "applied", message } };
+      repair = { ...repair, status: "applied", action: "no_applicable_edit", message };
+      logPhaseRepair("phase_repair_applied", repair);
+      return { tokenUsage, phaseRepair: repair };
     }
 
     const message = `Phase ${repair.phaseNumber} repair identified ${affectedFiles.length} affected file(s).`;
