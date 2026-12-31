@@ -80,6 +80,19 @@ function testStore(tokens) {
   };
 }
 
+test("the public session check detects missing HTTPS proxy trust even when health passes", async t => {
+  for (const trustProxyHops of [0, 1]) {
+    const server = createApp({ requireHttps: true, trustProxyHops }).listen(0, "127.0.0.1");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await new Promise(resolve => server.once("listening", resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    assert.equal((await fetch(`${url}/health`)).status, 200);
+    assert.equal((await fetch(`${url}/auth/session`)).status, 403);
+    const response = await fetch(`${url}/auth/session`, { headers: { "x-forwarded-proto": "https" } });
+    assert.equal(response.status, trustProxyHops === 0 ? 403 : 401);
+  }
+});
+
 test("hosted API isolates builds and resumes the same checkpoint through SSE clarification", async t => {
   const runner = graphRunner();
   const token = randomBytes(32).toString("base64url");

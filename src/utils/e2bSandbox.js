@@ -1,5 +1,5 @@
 import { integerSetting } from "./resourcePolicy.js";
-import { agentContext } from "./agentLog.js";
+import { agentContext, agentLog } from "./agentLog.js";
 import { generateCreateTableSQL } from "./databaseSchema.js";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -61,10 +61,11 @@ export async function createSandbox(dependencies, dbSchema, threadId) {
       : { allowPublicTraffic: false },
   });
   try {
+    agentLog.diagnostic("info", "sandbox_setup", { node: "setupSandbox", status: "provisioned", provider: "e2b" });
     await context?.resources?.trackSandbox(client.sandboxId);
     context?.signal?.throwIfAborted();
     const id = await register(client);
-    const result = await executeCommand(id, 'test -d /app && test -w /app || sudo install -d -o "$(id -u)" -g "$(id -g)" /app', 10000, "/");
+    const result = await setupCommand("workspace", id, 'test -d /app && test -w /app || sudo install -d -o "$(id -u)" -g "$(id -g)" /app', 10000, "/");
     if (result.exitCode) throw new Error("The E2B template must provide a writable /app workspace");
     for (const name of ["backend", "frontend"]) {
       const config = dependencies?.[name];
@@ -86,21 +87,32 @@ export async function createSandbox(dependencies, dbSchema, threadId) {
       ].join("\n"));
     }
     await writeFile(id, ".gitignore", "node_modules/\n.env\n.env.*\n!.env.example\ndist/\n");
-    const git = await executeCommand(id, "git init -q && git config user.email sandbox@devforge.invalid && git config user.name DevForge");
+    const git = await setupCommand("git_init", id, "git init -q && git config user.email sandbox@devforge.invalid && git config user.name DevForge");
     if (git.exitCode) throw new Error("The E2B template must include Git");
     return id;
   } catch (error) {
     sandboxes.delete(client.sandboxId);
-    await client.kill().catch(() => {});
+    await client.kill().catch(cleanupError => agentLog.diagnostic("error", "sandbox_cleanup_failed", {
+      node: "setupSandbox", error: cleanupError,
+    }));
     throw error;
   }
+}
+
+function setupCommand(stage, id, command, timeout, cwd) {
+  return executeCommand(id, command, timeout, cwd, undefined, (error, exitCode, stderr) => {
+    const reason = stage === "mongodb_probe" && /mongosh: (?:command )?not found/i.test(stderr)
+      ? "mongosh_missing" : stage === "mongodb_probe" && /ECONNREFUSED/i.test(stderr)
+        ? "mongodb_connection_refused" : undefined;
+    agentLog.diagnostic("error", "sandbox_command_failed", { node: "setupSandbox", stage, exitCode, reason, error });
+  });
 }
 
 async function initializeDatabase(id, schema) {
   if (!schema?.tables?.length) return null;
   if (/^mongodb$/i.test(schema.databaseType)) {
     const mongoUrl = "mongodb://127.0.0.1:27017/appdb";
-    const probe = await executeCommand(id, `mongosh '${mongoUrl}' --quiet --eval 'quit(db.runCommand({ping: 1}).ok ? 0 : 1)'`, 10000);
+    const probe = await setupCommand("mongodb_probe", id, `mongosh '${mongoUrl}' --quiet --eval 'quit(db.runCommand({ping: 1}).ok ? 0 : 1)'`, 10000);
     if (probe.exitCode) throw new Error("MongoDB builds require an E2B template with mongosh and MongoDB listening on port 27017");
     return mongoUrl;
   }
@@ -108,7 +120,7 @@ async function initializeDatabase(id, schema) {
 
   const socket = "/tmp/devforge-postgres";
   const databaseUrl = `postgresql://postgres@localhost/appdb?host=${encodeURIComponent(socket)}`;
-  const start = await executeCommand(id, `set -eu
+  const start = await setupCommand("postgres_start", id, `set -eu
 find_initdb() { command -v initdb || find /usr/lib/postgresql -name initdb 2>/dev/null | sort -V | tail -1; }
 init="$(find_initdb)"
 if [ -z "$init" ]; then
@@ -131,7 +143,7 @@ psql '${databaseUrl}' -v ON_ERROR_STOP=1 -c 'SELECT 1'`, 120000);
   const sqlFile = `/tmp/devforge-schema-${randomUUID()}.sql`;
   await entry(id).client.files.write(sqlFile, generateCreateTableSQL(schema));
   try {
-    const result = await executeCommand(id, `psql '${databaseUrl}' -v ON_ERROR_STOP=1 --single-transaction -f ${sqlFile}`, 15000);
+    const result = await setupCommand("postgres_schema", id, `psql '${databaseUrl}' -v ON_ERROR_STOP=1 --single-transaction -f ${sqlFile}`, 15000);
     if (result.exitCode) throw new Error(`PostgreSQL schema initialization failed: ${result.stderr.slice(-1200)}`);
   } finally {
     await executeCommand(id, `rm -f -- ${sqlFile}`, 5000);
@@ -203,7 +215,7 @@ export async function getFileList(id) {
   return result.stdout.split("\0").filter(Boolean).map(file => file.slice(2));
 }
 
-export async function executeCommand(id, command, timeout = 30000, cwd = workspace, limit = 65536) {
+export async function executeCommand(id, command, timeout = 30000, cwd = workspace, limit = 65536, onFailure) {
   const { client } = entry(id);
   let stdout = "";
   let stderr = "";
@@ -222,13 +234,25 @@ export async function executeCommand(id, command, timeout = 30000, cwd = workspa
     });
     return { stdout, stderr, exitCode, truncated };
   } catch (error) {
-    return { stdout, stderr: stderr || String(error.message).slice(0, limit), exitCode: error.exitCode || 1, truncated };
+    const exitCode = error.exitCode || 1;
+    onFailure?.(error, exitCode, stderr);
+    return { stdout, stderr: stderr || String(error.message).slice(0, limit), exitCode, truncated };
   }
 }
 
 export async function healthCheck(id) {
-  const result = await executeCommand(id, "test -w /app && node --version && npm --version && git --version && python3 --version && curl --version", 10000);
-  return { healthy: !result.exitCode, failures: result.exitCode ? [result.stderr || "Workspace, Node, npm, Git, Python 3, or curl unavailable"] : [], sandboxPath: workspace };
+  const result = await executeCommand(id, "test -w /app && node --version && npm --version && git --version && python3 --version && curl --version", 10000,
+    workspace, undefined, (error, exitCode) => agentLog.diagnostic("error", "sandbox_command_failed", {
+      node: "sandboxHealthCheck", stage: "health_probe", exitCode, error,
+    }));
+  const missingTool = /\b(node|npm|git|python3|curl): (?:command )?not found\b/.exec(result.stderr)?.[1];
+  return {
+    healthy: !result.exitCode,
+    failures: result.exitCode ? [result.stderr || "Workspace, Node, npm, Git, Python 3, or curl unavailable"] : [],
+    sandboxPath: workspace,
+    exitCode: result.exitCode,
+    reason: missingTool ? `${missingTool}_missing` : result.exitCode ? "health_probe_failed" : undefined,
+  };
 }
 
 const sizeCheck = `import json, os, stat, sys

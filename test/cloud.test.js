@@ -3,6 +3,10 @@ import path from "node:path";
 import test from "node:test";
 import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
 import { FileNotFoundError, Sandbox } from "e2b";
+import { describeBuildError } from "../src/api/buildDiagnostics.js";
+import { setupSandboxNode } from "../src/nodes/setupSandbox.js";
+import { sandboxHealthCheckNode, sandboxHealthRouter } from "../src/nodes/sandboxHealthCheck.js";
+import { withAgentContext } from "../src/utils/agentLog.js";
 import { RedisCheckpointer } from "../src/utils/redisCheckpointer.js";
 import {
   createSandbox, destroySandbox, executeCommand, getSandboxInfo, readFile,
@@ -107,6 +111,10 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
           options.onStdout(path.posix.normalize(file) + "\n");
         }
         if (command === "echo hello") options.onStdout("hello\n");
+        if (command.startsWith("mongosh")) {
+          options.onStderr("bash: mongosh: command not found\n");
+          throw Object.assign(new Error(`MongoDB probe failed using ${env.E2B_API_KEY}`), { exitCode: 127 });
+        }
         return { exitCode: 0, async kill() {} };
       },
     },
@@ -135,4 +143,27 @@ test("E2B verifies frontend-only and two-service previews and enforces workspace
   assert.equal(getSandboxInfo(id).provider, "e2b");
   await destroySandbox(id);
   assert.equal(getSandboxInfo(id), undefined);
+
+  await t.test("a failed MongoDB probe records the original stack before the health check skips", async () => {
+    const diagnostics = [];
+    await withAgentContext({ onDiagnostic: (_level, event, { error, ...details }) => {
+      diagnostics.push({ event, ...details, error: error && describeBuildError(error) });
+    } }, async () => {
+      const state = await setupSandboxNode({ blueprint: {
+        dependencies: { backend: {} }, dbSchema: { databaseType: "mongodb", tables: [{}] },
+      } }, { configurable: { thread_id: "mongo-build" } });
+      const health = await sandboxHealthCheckNode(state);
+      assert.equal(sandboxHealthRouter(health), "__end__");
+      assert.match(health.error, /MongoDB builds require an E2B template/);
+    });
+    assert.deepEqual(diagnostics.map(({ event, status }) => status ?? event), [
+      "provisioned", "sandbox_command_failed", "failed", "skipped",
+    ]);
+    const probe = diagnostics[1];
+    assert.equal(probe.reason, "mongosh_missing");
+    assert.equal(probe.exitCode, 127);
+    assert.match(probe.error.message, /MongoDB probe failed/);
+    assert.match(probe.error.stack, /test\/cloud\.test\.js/);
+    assert.ok(!JSON.stringify(diagnostics).includes(env.E2B_API_KEY));
+  });
 });

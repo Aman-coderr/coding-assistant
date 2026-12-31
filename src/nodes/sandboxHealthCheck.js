@@ -17,6 +17,9 @@ export async function sandboxHealthCheckNode(state) {
   const { sandboxId } = state;
 
   if (!sandboxId) {
+    agentLog.diagnostic("error", "sandbox_health", {
+      node: "sandboxHealthCheck", status: "skipped", healthy: false, reason: "missing_sandbox_id",
+    });
     agentLog.log("   ❌ No sandbox ID found");
     return {
       sandboxHealthy: false,
@@ -25,6 +28,10 @@ export async function sandboxHealthCheckNode(state) {
   }
 
   const result = await healthCheck(sandboxId);
+  agentLog.diagnostic(result.healthy ? "info" : "error", "sandbox_health", {
+    node: "sandboxHealthCheck", status: "checked", healthy: result.healthy,
+    failureCount: result.failures.length, exitCode: result.exitCode, reason: result.reason,
+  });
 
   if (result.healthy) {
     agentLog.log("   ✅ All health checks passed!");

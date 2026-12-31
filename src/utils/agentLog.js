@@ -9,4 +9,5 @@ export const agentLog = {
   log: (...args) => agentContext()?.logger?.log(...args),
   warn: (...args) => agentContext()?.logger?.warn(...args),
   error: (...args) => agentContext()?.logger?.error(...args),
+  diagnostic: (...args) => agentContext()?.onDiagnostic?.(...args),
 };

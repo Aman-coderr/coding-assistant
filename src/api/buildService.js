@@ -2,6 +2,7 @@ import { withAgentContext } from "../utils/agentLog.js";
 import { buildLeaseKey } from "./buildStore.js";
 import { ResourceLimitError } from "../utils/resourcePolicy.js";
 import { randomUUID } from "node:crypto";
+import { describeBuildError } from "./buildDiagnostics.js";
 
 export const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
 
@@ -14,8 +15,16 @@ export function publicBuild(build) {
   return { id, status, message, question: status === "waiting" ? question : null, createdAt, updatedAt, preview, downloadAvailable };
 }
 
-export function createBuildService({ store, runner, projects, tokenBudget, timeoutMs, maxOutputTokens = 8192, onError = () => {} }) {
+export function createBuildService({ store, runner, projects, tokenBudget, timeoutMs, maxOutputTokens = 8192,
+  onError = () => {}, onDiagnostic = () => {},
+}) {
   const active = new Map();
+
+  function report(buildId, level, event, { error, ...details } = {}) {
+    onDiagnostic({ level, event, buildId, ...details, ...(error !== undefined && {
+      error: describeBuildError(error, error?.name === "CommandExitError"),
+    }) });
+  }
 
   async function settle(build, token, status, message, patch = {}) {
     const next = { ...build, ...patch, status, message, updatedAt: new Date().toISOString() };
@@ -39,6 +48,8 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
     let result;
     let artifact;
     let sandboxId;
+    let lastNode;
+    const diagnostic = (level, event, details) => report(build.id, level, event, details);
     const heartbeat = setInterval(() => {
       if (renewal) return;
       renewal = (async () => {
@@ -49,7 +60,8 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
           } else if (await store.cancelRequested(build.id)) {
             controller.abort(new Error("Build cancelled"));
           }
-        } catch {
+        } catch (error) {
+          diagnostic("error", "build_lease_renewal_failed", { node: lastNode, error });
           leaseLost = true;
           controller.abort(new Error("Execution lease could not be renewed"));
         }
@@ -76,7 +88,9 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
           backup: (sandboxId, tag) => projects.backup?.(build.id, sandboxId, tag),
           restore: (state, backup) => projects.restore?.(build.id, state, backup),
         },
+        onDiagnostic: diagnostic,
         onEvent: async event => {
+          if (event.type === "agent_started") lastNode = event.agent;
           controller.signal.throwIfAborted();
           if (await store.save(build.id, token, null, event) !== 1) throw new Error("Execution lease lost");
         },
@@ -87,6 +101,10 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
       } else if (result.interrupted) {
         await settle(build, token, "interrupted", result.interrupted);
       } else if (result.state.error || result.state.currentPhase !== "done") {
+        diagnostic("error", "build_graph_failed", {
+          lastNode, sandboxCreated: Boolean(sandboxId || result.state.sandboxId),
+          sandboxHealthy: result.state.sandboxHealthy,
+        });
         await projects.cleanup(result.state, build.id);
         const reason = result.state.error?.match(/The daily sandbox budget is exhausted|The build's sandbox runtime budget is exhausted|Builds are temporarily paused|Task retry limit reached/)?.[0];
         await settle(build, token, "failed", reason || "The agent could not complete this build");
@@ -98,6 +116,9 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
         });
       }
     } catch (error) {
+      if (controller.signal.reason?.message !== "Build cancelled" && error?.message !== "Cancellation requested") {
+        diagnostic("error", "build_execution_failed", { node: lastNode, sandboxCreated: Boolean(sandboxId), error });
+      }
       if (leaseLost && !artifact) return;
       try {
         const saved = await store.get(build.id);
@@ -121,7 +142,8 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
               : error instanceof ResourceLimitError ? error.message : timedOut ? "Execution timed out; resume to continue"
               : "Execution interrupted; resume to continue");
         }
-      } catch {
+      } catch (outcomeError) {
+        diagnostic("error", "build_outcome_write_failed", { node: lastNode, error: outcomeError });
         onError("Could not persist build outcome");
       }
     } finally {
@@ -154,7 +176,10 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
         response: response ?? current.response,
       });
       started = true;
-      void execute(next, token, bypass).catch(() => onError("Build worker stopped unexpectedly"));
+      void execute(next, token, bypass).catch(error => {
+        report(id, "error", "build_worker_stopped", { error });
+        onError("Build worker stopped unexpectedly");
+      });
       return next;
     } finally {
       if (!started) await store.release(id, token, bypass ? undefined : build.owner);
@@ -167,7 +192,10 @@ export function createBuildService({ store, runner, projects, tokenBudget, timeo
       const build = { id: randomUUID(), owner, requirement, status: "queued", createdAt: now, updatedAt: now };
       const token = randomUUID();
       if (!await store.admit(build, token, true)) throw new BuildConflict("Build ID already exists");
-      void launch(build.id, "start", undefined, build, token).catch(() => onError("Build queued; use resume to retry execution"));
+      void launch(build.id, "start", undefined, build, token).catch(error => {
+        report(build.id, "error", "build_launch_failed", { error });
+        onError("Build queued; use resume to retry execution");
+      });
       return build;
     },
     async sweep() {

@@ -17,8 +17,8 @@ function pendingQuestion(snapshot) {
 export function createAgentRunner(graph) {
   const checkpoint = threadId => graph.getState(graphConfig(threadId));
 
-  async function run({ threadId, requirement, tokenBudget, response, logger, signal, lease, resources, onEvent }) {
-    return withAgentContext({ logger, signal, lease, resources }, async () => {
+  async function run({ threadId, requirement, tokenBudget, response, logger, signal, lease, resources, onEvent, onDiagnostic }) {
+    return withAgentContext({ logger, signal, lease, resources, onDiagnostic }, async () => {
       let config = { ...graphConfig(threadId), signal };
       const previous = await checkpoint(threadId);
       let question = pendingQuestion(previous);

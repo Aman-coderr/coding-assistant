@@ -26,7 +26,11 @@ async function start() {
   }
   const policy = { ...resourcePolicy(), sandboxReservationMs: sandboxSettings.timeoutMs };
   const authSettings = accountAuthSettings();
+  const requireHttps = process.env.NODE_ENV === "production";
   const trustProxyHops = integerSetting("TRUST_PROXY_HOPS", 0, { min: 0, max: 10 });
+  if (requireHttps && process.env.RENDER === "true" && trustProxyHops === 0) {
+    console.warn("DevForge will reject HTTPS requests forwarded by Render. Set TRUST_PROXY_HOPS=1 for the Free web service defined in render.yaml.");
+  }
   integerSetting("MAX_TASK_RETRIES", 2, { min: 0, max: 20 });
   integerSetting("MAX_COMMAND_TIMEOUT_MS", 120000, { max: 120000 });
   integerSetting("MAX_PROJECT_BYTES", 25 * 1024 * 1024, { max: 25 * 1024 * 1024 });
@@ -36,10 +40,20 @@ async function start() {
   const runner = createAgentRunner(buildGraph({ checkpointer }));
   const projects = createProjects(process.env.PROJECT_DIR, storage);
   const onError = message => console.error(message);
-  const service = createBuildService({ store, runner, projects, tokenBudget, timeoutMs, maxOutputTokens: policy.llmOutputTokens, onError });
+  const onDiagnostic = record => {
+    const line = JSON.stringify(record);
+    if (record.level === "error") console.error(line);
+    else console.log(line);
+  };
+  onDiagnostic({ level: "info", event: "sandbox_configuration", provider: "e2b",
+    template: process.env.E2B_TEMPLATE ? "configured" : "base", publicPreviews: false,
+    timeoutMs: sandboxSettings.timeoutMs,
+  });
+  const service = createBuildService({
+    store, runner, projects, tokenBudget, timeoutMs, maxOutputTokens: policy.llmOutputTokens, onError, onDiagnostic,
+  });
   const server = createApp({
-    store, service, projects, onError, authSettings, trustProxyHops,
-    requireHttps: process.env.NODE_ENV === "production",
+    store, service, projects, onError, authSettings, trustProxyHops, requireHttps,
   }).listen(port, "0.0.0.0", () => {
     console.log(`DevForge API listening on port ${port}`);
   });
